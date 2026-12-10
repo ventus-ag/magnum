@@ -25,6 +25,7 @@ from magnum.common import exception
 from magnum.common import policy
 from magnum.drivers.heat import k8s_template_def
 from magnum import objects
+from magnum.objects import fields
 
 
 def _get_cluster_resource(cluster_ident, admin_action=None):
@@ -43,6 +44,30 @@ def _parse_kube_minor(tag):
     if m:
         return int(m.group(1)) * 1000 + int(m.group(2))
     return None
+
+
+def _validate_upgrade_start(cluster, new_cluster_template, nodegroup):
+    """Refuse here what the conductor would refuse before starting.
+
+    The upgrade is cast: its preparation outlasts an RPC reply, and a
+    refusal in the conductor would reach nobody.
+    """
+    if cluster.status not in fields.ClusterStatus.UPGRADE_FROM:
+        raise exception.NotSupported(
+            operation='Upgrading a cluster when status is "%s"'
+            % cluster.status)
+    current = cluster.cluster_template
+    template_id = (nodegroup.labels or {}).get('cluster_template_id')
+    if not nodegroup.is_default and template_id:
+        current = api_utils.get_resource('ClusterTemplate', template_id)
+    driver = (current.server_type, current.cluster_distro, current.coe)
+    new_driver = (new_cluster_template.server_type,
+                  new_cluster_template.cluster_distro,
+                  new_cluster_template.coe)
+    if driver != new_driver:
+        raise exception.InvalidParameterValue(
+            "Driver change during upgrade is not supported. Current "
+            "driver: %s, new driver: %s." % (driver, new_driver))
 
 
 def _validate_upgrade_version_skew(cluster, new_cluster_template, nodegroup):
@@ -262,11 +287,12 @@ class ActionsController(base.Controller):
             # Allow non-default nodegroups to upgrade to any template
             # The cluster_template_id label will be updated in the driver
 
+        _validate_upgrade_start(cluster, new_cluster_template, nodegroup)
         _validate_upgrade_version_skew(cluster, new_cluster_template, nodegroup)
         if nodegroup.is_default:
             _validate_upgrade_network_driver(cluster, new_cluster_template)
 
-        pecan.request.rpcapi.cluster_upgrade(
+        pecan.request.rpcapi.cluster_upgrade_async(
             cluster,
             new_cluster_template,
             cluster_upgrade_req.max_batch_size,

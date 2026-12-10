@@ -92,7 +92,7 @@ class API(rpc_service.API):
 
     def cluster_upgrade_async(self, cluster, cluster_template, max_batch_size,
                               nodegroup):
-        return self._call('cluster_upgrade',
+        self._cast('cluster_upgrade',
                           cluster=cluster,
                           cluster_template=cluster_template,
                           max_batch_size=max_batch_size,

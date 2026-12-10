@@ -475,22 +475,7 @@ class Handler(object):
                         max_batch_size, nodegroup, rollback=False):
         LOG.debug('cluster_conductor cluster_upgrade')
 
-        # osc = clients.OpenStackClients(context)
-        allow_update_status = (
-            fields.ClusterStatus.CREATE_COMPLETE,
-            fields.ClusterStatus.UPDATE_COMPLETE,
-            fields.ClusterStatus.RESUME_COMPLETE,
-            fields.ClusterStatus.RESTORE_COMPLETE,
-            fields.ClusterStatus.ROLLBACK_COMPLETE,
-            fields.ClusterStatus.SNAPSHOT_COMPLETE,
-            fields.ClusterStatus.CHECK_COMPLETE,
-            fields.ClusterStatus.ADOPT_COMPLETE,
-            fields.ClusterStatus.UPDATE_FAILED,
-            # Allow recovery from a failed rollback (e.g. a migration update
-            # that aborted then could not roll back) by retrying the upgrade.
-            fields.ClusterStatus.ROLLBACK_FAILED,
-        )
-        if cluster.status not in allow_update_status:
+        if cluster.status not in fields.ClusterStatus.UPGRADE_FROM:
             conductor_utils.notify_about_cluster_operation(
                 context, taxonomy.ACTION_UPDATE, taxonomy.OUTCOME_FAILURE,
                 cluster)

@@ -17,6 +17,7 @@ from oslo_utils import uuidutils
 from magnum.common import context as magnum_context
 from magnum.conductor import api as rpcapi
 import magnum.conf
+from magnum.objects import fields
 from magnum.tests.unit.api import base as api_base
 from magnum.tests.unit.objects import utils as obj_utils
 
@@ -163,13 +164,14 @@ class TestClusterUpgrade(api_base.FunctionalTest):
             name='test_2', id=2)
         self.cluster_obj = obj_utils.create_test_cluster(
             self.context, name='cluster_example_A',
-            cluster_template_id=self.cluster_template1.uuid)
+            cluster_template_id=self.cluster_template1.uuid,
+            status=fields.ClusterStatus.CREATE_COMPLETE)
         self.nodegroup_obj = obj_utils.create_test_nodegroup(
             self.context, name='test_ng', cluster_id=self.cluster_obj.uuid,
             uuid='27e3153e-d5bf-4b7e-b517-fb518e17f34c',
             project_id=self.cluster_obj.project_id,
             is_default=False)
-        p = mock.patch.object(rpcapi.API, 'cluster_upgrade')
+        p = mock.patch.object(rpcapi.API, 'cluster_upgrade_async')
         self.mock_cluster_upgrade = p.start()
         self.mock_cluster_upgrade.side_effect = self._sim_rpc_cluster_upgrade
         self.addCleanup(p.stop)
@@ -208,7 +210,8 @@ class TestClusterUpgrade(api_base.FunctionalTest):
         obj_utils.create_test_cluster(
             user_context,
             uuid=cluster_uuid,
-            cluster_template_id=cluster_template_uuid)
+            cluster_template_id=cluster_template_uuid,
+            status=fields.ClusterStatus.CREATE_COMPLETE)
 
         cluster_upgrade_req = {"cluster_template": "test_2"}
         response = self.post_json(
@@ -285,6 +288,40 @@ class TestClusterUpgrade(api_base.FunctionalTest):
                                   expect_errors=True)
         self.assertEqual(404, response.status_code)
 
+    def test_upgrade_of_a_busy_cluster_is_refused(self):
+        self.cluster_obj.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+        self.cluster_obj.save()
+        response = self.post_json('/clusters/%s/actions/upgrade' %
+                                  self.cluster_obj.uuid,
+                                  {"cluster_template": "test_2"},
+                                  headers=HEADERS, expect_errors=True)
+        self.assertEqual(400, response.status_code)
+        self.assertIn('UPDATE_IN_PROGRESS',
+                      response.json['errors'][0]['detail'])
+        self.mock_cluster_upgrade.assert_not_called()
+
+    def test_upgrade_after_a_failed_update(self):
+        self.cluster_obj.status = fields.ClusterStatus.UPDATE_FAILED
+        self.cluster_obj.save()
+        response = self.post_json('/clusters/%s/actions/upgrade' %
+                                  self.cluster_obj.uuid,
+                                  {"cluster_template": "test_2"},
+                                  headers=HEADERS)
+        self.assertEqual(202, response.status_code)
+        self.mock_cluster_upgrade.assert_called_once()
+
+    def test_upgrade_to_another_driver_is_refused(self):
+        obj_utils.create_test_cluster_template(
+            self.context, uuid=uuidutils.generate_uuid(), name='test_3',
+            id=3, server_type='bm')
+        response = self.post_json('/clusters/%s/actions/upgrade' %
+                                  self.cluster_obj.uuid,
+                                  {"cluster_template": "test_3"},
+                                  headers=HEADERS, expect_errors=True)
+        self.assertEqual(400, response.status_code)
+        self.assertIn('Driver change', response.json['errors'][0]['detail'])
+        self.mock_cluster_upgrade.assert_not_called()
+
     def test_upgrade_non_default_ng_invalid_ct(self):
         cluster_upgrade_req = {
             "cluster_template": "test_2",
@@ -303,7 +340,7 @@ class TestClusterUpgradeNetworkDriver(api_base.FunctionalTest):
 
     def setUp(self):
         super(TestClusterUpgradeNetworkDriver, self).setUp()
-        p = mock.patch.object(rpcapi.API, 'cluster_upgrade')
+        p = mock.patch.object(rpcapi.API, 'cluster_upgrade_async')
         self.mock_cluster_upgrade = p.start()
         self.addCleanup(p.stop)
 
@@ -317,7 +354,8 @@ class TestClusterUpgradeNetworkDriver(api_base.FunctionalTest):
         current = self._template(1, driver, kube_tag)
         target = self._template(2, to_driver, to_kube_tag)
         cluster = obj_utils.create_test_cluster(
-            self.context, cluster_template_id=current.uuid, labels=labels)
+            self.context, cluster_template_id=current.uuid, labels=labels,
+            status=fields.ClusterStatus.UPDATE_COMPLETE)
         return self.post_json(
             '/clusters/%s/actions/upgrade' % cluster.uuid,
             {"cluster_template": target.uuid}, headers=HEADERS,

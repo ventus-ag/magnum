@@ -45,6 +45,13 @@ class ClusterStatus(fields.Enum):
     STATUS_FAILED = (CREATE_FAILED, UPDATE_FAILED,
                      DELETE_FAILED, ROLLBACK_FAILED, RESUME_FAILED)
 
+    # A failed rollback (a migration update that aborted and could not roll
+    # back) is recovered by retrying the upgrade.
+    UPGRADE_FROM = (CREATE_COMPLETE, UPDATE_COMPLETE, RESUME_COMPLETE,
+                    RESTORE_COMPLETE, ROLLBACK_COMPLETE, SNAPSHOT_COMPLETE,
+                    CHECK_COMPLETE, ADOPT_COMPLETE, UPDATE_FAILED,
+                    ROLLBACK_FAILED)
+
     def __init__(self):
         super(ClusterStatus, self).__init__(valid_values=ClusterStatus.ALL)
 
