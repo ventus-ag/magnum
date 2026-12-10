@@ -1226,6 +1226,49 @@ class TestMemberOwnedParams(base.TestCase):
         self.assertEqual('--oidc-ca-file=/etc/kubernetes/files/oidc_ca',
                          params['kubeapi_options'])
 
+    @patch('magnum.drivers.heat.driver.clients.OpenStackClients')
+    def test_update_stack_migrates_a_stack_on_old_child_templates(
+            self, mock_osc_cls):
+        driver = DummyKubernetesDriver()
+        driver.definition.label_derived_params.return_value = frozenset()
+        driver.definition.get_scale_params.return_value = {
+            'number_of_minions': 3}
+        osc = mock_osc_cls.return_value
+        legacy_root = mock.MagicMock(parameters={
+            'number_of_minions': 2, 'heapster_enabled': 'false'})
+        osc.heat.return_value.stacks.get.return_value = legacy_root
+        worker = mock.MagicMock(role='worker', stack_id='cluster-stack',
+                                is_default=True, node_count=3)
+        cluster = self._cluster(
+            mock.MagicMock(role='master', stack_id='cluster-stack',
+                           is_default=True), worker)
+        driver._get_nested_stack_ids = mock.MagicMock(return_value=[])
+        driver._prepare_stack_for_template_update = mock.MagicMock()
+        aliased = {'parameters': {'number_of_minions': {}},
+                   'resources': {'kube_minions': {'type': 'OS::Heat::'
+                                                  'ResourceGroup'}}}
+        driver._get_stack_update_template_fields = mock.MagicMock(
+            return_value={'template': {'parameters': {
+                'number_of_minions': {}}}, 'environment_files': [],
+                'files': {'kubeminion.yaml': '{}'}})
+        driver._alias_resource_group_child_templates_for_rolling_migration = (
+            mock.MagicMock(return_value=(aliased, {'kube_minions': (
+                'kubeminion.yaml', 'kubeminion-abc.yaml')})))
+        driver._pin_existing_child_templates_from_members = mock.MagicMock()
+        driver._recover_dropped_group_param_values = mock.MagicMock(
+            side_effect=lambda osc, stack_id, raw: raw)
+
+        driver._update_stack(mock.sentinel.ctx, cluster)
+
+        _, kwargs = osc.heat.return_value.stacks.update.call_args
+        self.assertIs(aliased, kwargs['template'])
+        self.assertIn('heapster_enabled', kwargs['template']['parameters'])
+        pin = driver._pin_existing_child_templates_from_members
+        pin.assert_called_once_with(
+            osc, 'cluster-stack', {'kube_minions': (
+                'kubeminion.yaml', 'kubeminion-abc.yaml')},
+            {'kubeminion.yaml': '{}'})
+
     def test_preserve_member_params_reads_the_target_nodegroup(self):
         driver = DummyKubernetesDriver()
         driver.definition.label_derived_params.return_value = frozenset(

@@ -2514,6 +2514,12 @@ class HeatDriver(driver.Driver):
         template_fields = self._get_stack_update_template_fields(
             context, cluster, nodegroups=nodegroups
         )
+        # Bumps timestamp_upgrade and re-renders every member: the same
+        # migration an upgrade does, or a stack still on the old child
+        # templates fails "Unknown Property ..." here.
+        template_fields["template"], _, _ = self._migration_safe_template(
+            osc, nodegroup.stack_id, template_fields["template"],
+            template_fields["files"])
 
         self._set_non_rotation_stack_flags(scale_params)
         scale_params["timestamp_upgrade"] = self._get_reconcile_timestamp()
@@ -2843,6 +2849,39 @@ class KubernetesDriver(HeatDriver):
                 cluster.uuid,
                 e,
             )
+
+    def _migration_safe_template(self, osc, stack_id, template, tpl_files):
+        """Make a full-template update safe for a stack not yet migrated.
+
+        A rolling ``existing: True`` update re-renders the members outside
+        its batch with their existing definition: the old child schema and
+        parameters the new template may have dropped. Returns the template
+        to send, the live stack and its raw parameters.
+        """
+        template, aliased = (
+            self._alias_resource_group_child_templates_for_rolling_migration(
+                template, tpl_files
+            )
+        )
+        # Recover clusters already broken by a prior failed migration attempt:
+        # pin the genuine pre-migration child templates (fetched from the
+        # untouched member stacks) under their original keys so stale member
+        # definitions validate against the schema they were created with.
+        self._pin_existing_child_templates_from_members(
+            osc, stack_id, aliased, tpl_files
+        )
+        stack = osc.heat().stacks.get(stack_id)
+        # Values for params the retained members still reference but a prior
+        # failed migration already dropped from the parent: injection needs
+        # a value source or every retry fails "Property X not assigned".
+        raw_parameters = self._recover_dropped_group_param_values(
+            osc, stack_id, stack.parameters.copy()
+        )
+        # Re-declare dropped parameters so the retained members' {get_param}
+        # references resolve. RAW params (masked included) so a dropped
+        # `password` is re-declared too; existing: True keeps its real value.
+        template = self._inject_deprecated_parameters(template, raw_parameters)
+        return template, stack, raw_parameters
 
     def _get_stack_update_template_fields(self, context, cluster, nodegroups=None):
         template_path, _, env_files = self._extract_template_definition(
@@ -3634,41 +3673,9 @@ class FedoraKubernetesDriver(KubernetesDriver):
         tpl_files, template = template_utils.get_template_contents(template_path)
         environment_files, env_map = self._get_env_files(template_path, env_files)
         tpl_files.update(env_map)
-        template, aliased = (
-            self._alias_resource_group_child_templates_for_rolling_migration(
-                template, tpl_files
-            )
-        )
-        # Recover clusters already broken by a prior failed migration attempt:
-        # pin the genuine pre-migration child templates (fetched from the
-        # untouched member stacks) under their original keys so stale member
-        # definitions validate against the schema they were created with.
-        self._pin_existing_child_templates_from_members(
-            osc, stack_id, aliased, tpl_files
-        )
-
-        # Fetch the current stack parameters, then re-declare in the new
-        # template any the new template dropped.  A rolling ``existing: True``
-        # update keeps retained (non-batch) members referencing those removed
-        # parameters via ``{get_param: X}``; re-declaring keeps the references
-        # resolvable instead of failing ``Property X not assigned`` (the
-        # parameter-side counterpart to the alias/pin child-schema step).
-        # Handles removed, renamed, or deprecated parameters automatically —
-        # no hardcoded deprecation list.
-        stack = osc.heat().stacks.get(stack_id)
-        raw_parameters = stack.parameters.copy()
-        # Recover values for params the retained RG members still reference
-        # but a prior stored (failed) migration already dropped from the
-        # parent -- without this, injection has no value source and every
-        # retry fails "Property X not assigned".
-        raw_parameters = self._recover_dropped_group_param_values(
-            osc, stack_id, raw_parameters
-        )
+        template, stack, raw_parameters = self._migration_safe_template(
+            osc, stack_id, template, tpl_files)
         current_parameters = heat_tdef.omit_masked_heat_parameters(raw_parameters)
-        # Pass RAW params (masked included) so masked-but-dropped parameters
-        # like `password` are still re-declared; their masked value is never
-        # passed back — existing: True preserves the real one.
-        template = self._inject_deprecated_parameters(template, raw_parameters)
 
         self._set_non_rotation_stack_flags(
             heat_params,
@@ -3864,41 +3871,9 @@ class UbuntuKubernetesDriver(KubernetesDriver):
         tpl_files, template = template_utils.get_template_contents(template_path)
         environment_files, env_map = self._get_env_files(template_path, env_files)
         tpl_files.update(env_map)
-        template, aliased = (
-            self._alias_resource_group_child_templates_for_rolling_migration(
-                template, tpl_files
-            )
-        )
-        # Recover clusters already broken by a prior failed migration attempt:
-        # pin the genuine pre-migration child templates (fetched from the
-        # untouched member stacks) under their original keys so stale member
-        # definitions validate against the schema they were created with.
-        self._pin_existing_child_templates_from_members(
-            osc, stack_id, aliased, tpl_files
-        )
-
-        # Fetch the current stack parameters, then re-declare in the new
-        # template any the new template dropped.  A rolling ``existing: True``
-        # update keeps retained (non-batch) members referencing those removed
-        # parameters via ``{get_param: X}``; re-declaring keeps the references
-        # resolvable instead of failing ``Property X not assigned`` (the
-        # parameter-side counterpart to the alias/pin child-schema step).
-        # Handles removed, renamed, or deprecated parameters automatically —
-        # no hardcoded deprecation list.
-        stack = osc.heat().stacks.get(stack_id)
-        raw_parameters = stack.parameters.copy()
-        # Recover values for params the retained RG members still reference
-        # but a prior stored (failed) migration already dropped from the
-        # parent -- without this, injection has no value source and every
-        # retry fails "Property X not assigned".
-        raw_parameters = self._recover_dropped_group_param_values(
-            osc, stack_id, raw_parameters
-        )
+        template, stack, raw_parameters = self._migration_safe_template(
+            osc, stack_id, template, tpl_files)
         current_parameters = heat_tdef.omit_masked_heat_parameters(raw_parameters)
-        # Pass RAW params (masked included) so masked-but-dropped parameters
-        # like `password` are still re-declared; their masked value is never
-        # passed back — existing: True preserves the real one.
-        template = self._inject_deprecated_parameters(template, raw_parameters)
 
         self._set_non_rotation_stack_flags(
             heat_params,
