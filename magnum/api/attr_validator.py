@@ -107,6 +107,53 @@ def validate_node_image(context, image, cluster_template, flavor=None):
     return found
 
 
+def _template_disk_bus(cli, image):
+    """Disk bus of a template's image; a deleted one was virtio."""
+    try:
+        return validate_image(cli, image).get('hw_disk_bus') or 'virtio'
+    except exception.ImageNotFound:
+        return 'virtio'
+
+
+def validate_template_image(context, cluster_template, new_template):
+    """Validate the image replacing the one of an existing template.
+
+    Clusters made from the template keep their nodes' images; new clusters
+    and nodegroups added to the old ones boot this image with the
+    template's driver, which follows the distro fixed at creation.
+    """
+
+    cli = clients.OpenStackClients(context)
+    found = validate_image(cli, new_template['image_id'])
+    name = found.get('name') or found.get('id')
+    if found.get('status', 'active') != 'active':
+        raise exception.InvalidParameterValue(_(
+            "Image %(image)s is %(status)s, not active.") % {
+                'image': name, 'status': found['status']})
+    if found['os_distro'] != cluster_template.cluster_distro:
+        raise exception.InvalidParameterValue(_(
+            "Image %(image)s is %(distro)s, the template is %(expected)s; "
+            "another distro needs a new template.") % {
+                'image': name, 'distro': found['os_distro'],
+                'expected': cluster_template.cluster_distro})
+    if (new_template.get('public') and
+            found.get('visibility') not in ('public', 'community')):
+        raise exception.InvalidParameterValue(_(
+            "Image %(image)s is not public, the template is.") % {
+                'image': name})
+    bus = found.get('hw_disk_bus') or 'virtio'
+    old_bus = _template_disk_bus(cli, cluster_template.image_id)
+    if bus != old_bus:
+        raise exception.InvalidParameterValue(_(
+            "Image %(image)s uses the %(bus)s disk bus, the template "
+            "%(old_bus)s.") % {'image': name, 'bus': bus,
+                               'old_bus': old_bus})
+    for flavor in {new_template.get('master_flavor_id'),
+                   new_template.get('flavor_id')}:
+        validate_image_fits_flavor(cli, found, flavor)
+    return found
+
+
 def validate_flavor(cli, flavor):
     """Validate flavor.
 

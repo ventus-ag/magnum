@@ -466,6 +466,9 @@ class ClusterTemplatesController(base.Controller):
         new_cluster_template_dict = new_cluster_template.as_dict()
         attr_validator.validate_os_resources(context,
                                              new_cluster_template_dict)
+        if new_cluster_template.image_id != cluster_template.image_id:
+            attr_validator.validate_template_image(
+                context, cluster_template, new_cluster_template_dict)
         # check permissions when updating ClusterTemplate public or hidden flag
         if (cluster_template.public != new_cluster_template.public or
                 cluster_template.hidden != new_cluster_template.hidden):
