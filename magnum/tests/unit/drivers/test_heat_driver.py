@@ -11,15 +11,18 @@
 # under the License.
 
 import base64
+import datetime
 import json
 from unittest import mock
 from unittest.mock import patch
 
 import eventlet
 from heatclient import exc as heatexc
+from oslo_utils import timeutils
 from oslo_utils import uuidutils
 
 from magnum.common import exception
+from magnum.conductor import utils as conductor_utils
 import magnum.conf
 from magnum.drivers.heat import driver as heat_driver
 from magnum.drivers.heat import k8s_template_def as k8s_tdef
@@ -183,6 +186,35 @@ class TestHeatPoller(base.TestCase):
 
         self.assertEqual(cluster_status.CREATE_FAILED, cluster.status)
         self.assertEqual(1, cluster.save.call_count)
+
+    def _claimed_poll(self, stack_status, age=0):
+        cluster, poller = self.setup_poll_test(
+            default_stack_status=stack_status)
+        cluster.status = cluster_status.UPDATE_IN_PROGRESS
+        master = cluster.default_ng_master
+        master.status = cluster_status.UPDATE_IN_PROGRESS
+        master.status_reason = conductor_utils.PREPARING_UPDATE
+        master.updated_at = (timeutils.utcnow(with_timezone=True) -
+                             datetime.timedelta(seconds=age))
+        poller.poll_and_check()
+        return cluster, master
+
+    def test_poll_holds_an_update_the_conductor_prepares(self):
+        # The stack still shows the last operation; the next has begun.
+        for stack_status in (cluster_status.UPDATE_COMPLETE,
+                             cluster_status.UPDATE_FAILED):
+            cluster, master = self._claimed_poll(stack_status)
+            self.assertEqual(cluster_status.UPDATE_IN_PROGRESS,
+                             cluster.status)
+            self.assertEqual(cluster_status.UPDATE_IN_PROGRESS, master.status)
+            master.save.assert_not_called()
+
+    def test_poll_lets_go_of_a_claim_its_conductor_lost(self):
+        cluster, master = self._claimed_poll(
+            cluster_status.UPDATE_COMPLETE,
+            age=conductor_utils.PREPARING_UPDATE_TTL + 60)
+        self.assertEqual(cluster_status.UPDATE_COMPLETE, cluster.status)
+        self.assertEqual(cluster_status.UPDATE_COMPLETE, master.status)
 
     def test_poll_and_check_updating(self):
         cluster, poller = self.setup_poll_test(

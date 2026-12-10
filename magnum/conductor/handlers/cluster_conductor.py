@@ -179,6 +179,7 @@ class Handler(object):
         # in case of an exception.
         old_node_count = worker_ng.node_count
         previous_labels = None
+        claimed = conductor_utils.claim_update(cluster, worker_ng)
 
         try:
             conductor_utils.notify_about_cluster_operation(
@@ -241,6 +242,7 @@ class Handler(object):
                 # Restore the node_count
                 worker_ng.node_count = old_node_count
                 worker_ng.save()
+            conductor_utils.release_claim(claimed, refused=True)
             conductor_utils.notify_about_cluster_operation(
                 context, taxonomy.ACTION_UPDATE, taxonomy.OUTCOME_FAILURE,
                 cluster)
@@ -250,6 +252,7 @@ class Handler(object):
             raise
 
         cluster.save()
+        conductor_utils.release_claim(claimed)
         return cluster
 
     def _follow_up_floating_ips(self, context, cluster_uuid, enabled):
@@ -410,7 +413,7 @@ class Handler(object):
         # Resize cluster
         try:
             nodegroup.node_count = node_count
-            nodegroup.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+            claimed = conductor_utils.claim_update(cluster, nodegroup)
             nodegroup.save()
             conductor_utils.notify_about_cluster_operation(
                 context, taxonomy.ACTION_UPDATE, taxonomy.OUTCOME_PENDING,
@@ -420,6 +423,7 @@ class Handler(object):
                                           nodegroup)
             cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
             cluster.status_reason = None
+            conductor_utils.release_claim(claimed)
         except Exception as e:
             cluster.status = conductor_utils.refused_update_status(e)
             cluster.status_reason = six.text_type(e)
@@ -516,6 +520,7 @@ class Handler(object):
         cluster_driver = driver.Driver.get_driver(ct.server_type,
                                                   ct.cluster_distro,
                                                   ct.coe)
+        conductor_utils.claim_update(cluster, nodegroup)
 
         # Heal a broken/missing Keystone trust before the Heat update. A trust
         # whose trustor (e.g. a disabled/deleted OIDC user) was removed is gone
@@ -566,6 +571,7 @@ class Handler(object):
             cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
             nodegroup.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
             cluster.status_reason = None
+            nodegroup.status_reason = None
             if (cluster.labels != wtypes.Unset and cluster.labels is not None
               and 'min_node_count' in cluster.labels):
                 nodegroup.min_node_count = cluster.labels['min_node_count']

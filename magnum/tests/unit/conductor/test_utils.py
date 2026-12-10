@@ -17,7 +17,10 @@ from unittest.mock import patch
 
 from magnum.conductor import utils
 from magnum import objects
+from magnum.objects import fields
 from magnum.tests import base
+from magnum.tests.unit.db import base as db_base
+from magnum.tests.unit.objects import utils as obj_utils
 
 
 class TestConductorUtils(base.TestCase):
@@ -230,3 +233,51 @@ class TestConductorUtils(base.TestCase):
         result = utils._get_request_audit_info(context)
         self._assert_for_user_project_domain_resource(result, context,
                                                       mock_resource)
+
+
+class TestUpdateClaim(db_base.DbTestCase):
+
+    def setUp(self):
+        super(TestUpdateClaim, self).setUp()
+        self.cluster = obj_utils.create_test_cluster(
+            self.context, status=fields.ClusterStatus.UPDATE_COMPLETE)
+        self.ng = self.cluster.default_ng_worker
+
+    def _stored(self):
+        cluster = objects.Cluster.get_by_uuid(self.context, self.cluster.uuid)
+        ng = objects.NodeGroup.get(self.context, self.cluster.uuid,
+                                   self.ng.uuid)
+        return cluster, ng
+
+    def test_claim_writes_the_status_alone(self):
+        self.cluster.labels = {'kube_tag': 'v1.36.2'}
+        utils.claim_update(self.cluster, self.ng)
+
+        cluster, ng = self._stored()
+        for record in (cluster, ng, self.cluster, self.ng):
+            self.assertEqual(fields.ClusterStatus.UPDATE_IN_PROGRESS,
+                             record.status)
+            self.assertEqual(utils.PREPARING_UPDATE, record.status_reason)
+        # A change waits for the stack that takes it.
+        self.assertNotEqual({'kube_tag': 'v1.36.2'}, cluster.labels)
+        self.assertEqual({'labels'}, self.cluster.obj_what_changed())
+
+    def test_a_prepared_update_drops_the_reason(self):
+        claimed = utils.claim_update(self.cluster, self.ng)
+        self.cluster.status_reason = 'set by the operation'
+        utils.release_claim(claimed)
+
+        cluster, ng = self._stored()
+        self.assertEqual(fields.ClusterStatus.UPDATE_IN_PROGRESS, ng.status)
+        self.assertIsNone(ng.status_reason)
+        self.assertEqual(utils.PREPARING_UPDATE, cluster.status_reason)
+
+    def test_a_refused_update_puts_the_status_back(self):
+        before = [(r.status, r.status_reason) for r in self._stored()]
+        claimed = utils.claim_update(self.cluster, self.ng)
+        utils.release_claim(claimed, refused=True)
+
+        self.assertEqual(before, [(r.status, r.status_reason)
+                                  for r in self._stored()])
+        self.assertEqual(before, [(r.status, r.status_reason)
+                                  for r in (self.cluster, self.ng)])

@@ -20,6 +20,8 @@ from heatclient import exc
 
 from magnum.common import exception
 from magnum.conductor.handlers import nodegroup_conductor
+from magnum.conductor import utils as conductor_utils
+from magnum import objects
 from magnum.objects import fields
 from magnum.tests.unit.db import base as db_base
 from magnum.tests.unit.objects import utils as obj_utils
@@ -104,6 +106,31 @@ class TestHandler(db_base.DbTestCase):
                          self.cluster.status)
         self.assertEqual(fields.ClusterStatus.UPDATE_IN_PROGRESS,
                          self.nodegroup.status)
+
+    @patch('magnum.drivers.common.driver.Driver.get_driver')
+    def test_nodegroup_update_shows_while_it_is_prepared(self,
+                                                         mock_get_driver):
+        seen = []
+
+        def prepare(context, cluster, nodegroup):
+            stored = objects.NodeGroup.get(self.context, self.cluster.uuid,
+                                           self.nodegroup.uuid)
+            seen.append((stored.status, stored.status_reason,
+                         objects.Cluster.get_by_uuid(
+                             self.context, self.cluster.uuid).status))
+        mock_get_driver.return_value.update_nodegroup.side_effect = prepare
+
+        self.handler.nodegroup_update(self.context, self.cluster,
+                                      self.nodegroup)
+
+        self.assertEqual([(fields.ClusterStatus.UPDATE_IN_PROGRESS,
+                           conductor_utils.PREPARING_UPDATE,
+                           fields.ClusterStatus.UPDATE_IN_PROGRESS)], seen)
+        stored = objects.NodeGroup.get(self.context, self.cluster.uuid,
+                                       self.nodegroup.uuid)
+        self.assertEqual(fields.ClusterStatus.UPDATE_IN_PROGRESS,
+                         stored.status)
+        self.assertIsNone(stored.status_reason)
 
     @patch('magnum.drivers.common.driver.Driver.get_driver')
     def test_nodegroup_update_resuming_an_image_roll(self, mock_get_driver):

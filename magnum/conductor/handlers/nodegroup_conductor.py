@@ -108,9 +108,7 @@ class Handler(object):
     def nodegroup_update(self, context, cluster, nodegroup,
                          resume_image=False):
         LOG.debug("nodegroup_conductor nodegroup_update")
-        cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
-        cluster.save()
-        nodegroup.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+        claimed = conductor_utils.claim_update(cluster, nodegroup)
 
         try:
             cluster_driver = driver.Driver.get_driver_for_cluster(context,
@@ -138,11 +136,13 @@ class Handler(object):
             nodegroup.save()
             cluster.status = nodegroup.status
             cluster.save()
+            conductor_utils.release_claim(claimed)
             if isinstance(e, exc.HTTPBadRequest):
                 e = exception.InvalidParameterValue(message=six.text_type(e))
                 raise e
             raise
 
+        conductor_utils.release_claim(claimed)
         return nodegroup
 
     def nodegroup_delete(self, context, cluster, nodegroup):

@@ -29,6 +29,7 @@ from string import digits
 from oslo_config import cfg
 from oslo_log import log as logging
 from oslo_utils import importutils
+from oslo_utils import timeutils
 from oslo_utils import uuidutils
 
 from glanceclient import exc as glance_exc
@@ -4035,6 +4036,23 @@ class HeatPoller(object):
                 return True
         return False
 
+    def _preparing_update(self, stack):
+        """Whether the conductor still prepares the update it claimed.
+
+        The stack shows the previous operation's outcome until then; a
+        claim past its TTL lost its conductor and the stack is taken as is.
+        """
+        ng = self.nodegroup
+        return (
+            ng.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+            and ng.status_reason == conductor_utils.PREPARING_UPDATE
+            and not stack.stack_status.endswith("_IN_PROGRESS")
+            and not timeutils.is_older_than(
+                ng.updated_at or ng.created_at,
+                conductor_utils.PREPARING_UPDATE_TTL,
+            )
+        )
+
     def extract_nodegroup_status(self):
 
         if self.nodegroup.stack_id is None:
@@ -4058,6 +4076,14 @@ class HeatPoller(object):
             stack = self.openstack_client.heat().stacks.get(
                 self.nodegroup.stack_id, resolve_outputs=False
             )
+
+            if self._preparing_update(stack):
+                return NodeGroupStatus(
+                    name=self.nodegroup.name,
+                    status=self.nodegroup.status,
+                    is_default=self.nodegroup.is_default,
+                    reason=self.nodegroup.status_reason,
+                )
 
             if stack.stack_status in (
                 fields.ClusterStatus.CREATE_COMPLETE,
