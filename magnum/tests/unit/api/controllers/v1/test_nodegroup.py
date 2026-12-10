@@ -269,11 +269,76 @@ class TestPost(NodeGroupControllerTest):
         self.mock_ng_create = p.start()
         self.mock_ng_create.side_effect = self._simulate_nodegroup_create
         self.addCleanup(p.stop)
+        p = mock.patch('magnum.api.attr_validator.validate_node_image')
+        self.mock_validate_image = p.start()
+        self.addCleanup(p.stop)
         self.url = "/clusters/%s/nodegroups" % self.cluster.uuid
 
     def _simulate_nodegroup_create(self, cluster, nodegroup):
         nodegroup.create()
         return nodegroup
+
+    def test_create_nodegroup_validates_a_chosen_image(self):
+        ng_dict = apiutils.nodegroup_post_data(image_id='chosen-image')
+
+        response = self.post_json(self.url, ng_dict)
+
+        self.assertEqual(202, response.status_int)
+        self.assertEqual('chosen-image', response.json['image_id'])
+        args = self.mock_validate_image.call_args[0]
+        self.assertEqual('chosen-image', args[1])
+        self.assertEqual(self.cluster.cluster_template.uuid, args[2].uuid)
+
+    def test_create_nodegroup_rejects_an_unusable_image(self):
+        self.mock_validate_image.side_effect = (
+            exception.InvalidParameterValue('Image x is not public.'))
+        ng_dict = apiutils.nodegroup_post_data(image_id='chosen-image')
+
+        response = self.post_json(self.url, ng_dict, expect_errors=True)
+
+        self.assertEqual(400, response.status_int)
+        self.mock_ng_create.assert_not_called()
+
+    def _create_on_the_template_image(self, ng_dict):
+        response = self.post_json(self.url, ng_dict)
+
+        self.assertEqual(202, response.status_int)
+        self.assertEqual(self.cluster.cluster_template.image_id,
+                         response.json['image_id'])
+        self.mock_validate_image.assert_not_called()
+
+    def test_create_nodegroup_defaults_to_the_template_image(self):
+        ng_dict = apiutils.nodegroup_post_data()
+        del ng_dict['image_id']
+
+        self._create_on_the_template_image(ng_dict)
+
+    def test_create_nodegroup_defaults_to_the_image_of_its_own_template(self):
+        template = obj_utils.create_test_cluster_template(
+            self.context, uuid=uuidutils.generate_uuid(), id=4321,
+            name='pool-template', image_id='pool-template-image')
+        ng_dict = apiutils.nodegroup_post_data(
+            labels={'cluster_template_id': template.uuid})
+        del ng_dict['image_id']
+
+        response = self.post_json(self.url, ng_dict)
+
+        self.assertEqual(202, response.status_int)
+        self.assertEqual('pool-template-image', response.json['image_id'])
+        self.mock_validate_image.assert_not_called()
+
+    def test_create_nodegroup_on_a_template_that_is_gone_rejected(self):
+        ng_dict = apiutils.nodegroup_post_data(
+            labels={'cluster_template_id': uuidutils.generate_uuid()})
+
+        response = self.post_json(self.url, ng_dict, expect_errors=True)
+
+        self.assertEqual(404, response.status_int)
+        self.mock_ng_create.assert_not_called()
+
+    def test_create_nodegroup_takes_the_template_image_unchecked(self):
+        self._create_on_the_template_image(apiutils.nodegroup_post_data(
+            image_id=self.cluster.cluster_template.image_id))
 
     @mock.patch('oslo_utils.timeutils.utcnow')
     def test_create_nodegroup(self, mock_utcnow):
@@ -571,9 +636,14 @@ class TestPatch(NodeGroupControllerTest):
         self.mock_ng_update = p.start()
         self.mock_ng_update.side_effect = self._simulate_nodegroup_update
         self.addCleanup(p.stop)
+        p = mock.patch.object(rpcapi.API, 'nodegroup_image_blocker',
+                              return_value=None)
+        self.mock_image_blocker = p.start()
+        self.addCleanup(p.stop)
         self.url = "/clusters/%s/nodegroups/" % self.cluster.uuid
 
-    def _simulate_nodegroup_update(self, cluster, nodegroup):
+    def _simulate_nodegroup_update(self, cluster, nodegroup,
+                                   resume_image=False):
         nodegroup.save()
         return nodegroup
 
@@ -700,6 +770,173 @@ class TestPatch(NodeGroupControllerTest):
         self.assertEqual('application/json', response.content_type)
         self.assertEqual(400, response.status_code)
         self.assertIsNotNone(response.json['errors'])
+
+    def _replace_image(self, nodegroup=None, os_distro=None, extra=(),
+                       visibility='public'):
+        nodegroup = nodegroup or self.nodegroup
+        image = {'id': 'new-image-id', 'name': 'new_image',
+                 'visibility': visibility,
+                 'os_distro': os_distro or
+                 self.cluster.cluster_template.cluster_distro}
+        patch = [{'path': '/image_id', 'value': 'new_image',
+                  'op': 'replace'}] + list(extra)
+        template_image = {'id': 'template-image-id',
+                          'os_distro': image['os_distro']}
+        with mock.patch('magnum.api.attr_validator.validate_image',
+                        side_effect=lambda cli, ref: (
+                            image if ref == 'new_image'
+                            else template_image)), \
+                mock.patch('magnum.api.attr_validator.'
+                           'validate_image_fits_flavor') as fits:
+            response = self.patch_json(self.url + nodegroup.uuid, patch,
+                                       expect_errors=True)
+        return response, fits
+
+    def test_replace_image_id_ok(self):
+        # An image change rides the params-only nodegroup_update path and
+        # rebuilds the pool in place.
+        response, fits = self._replace_image()
+
+        self.assertEqual(202, response.status_code)
+        fits.assert_called_once()
+        self.mock_ng_update.assert_called_once()
+        response = self.get_json(self.url + self.nodegroup.uuid)
+        self.assertEqual('new_image', response['image_id'])
+
+    def test_replace_image_id_the_pool_cannot_take_rejected(self):
+        # Refused before the update is cast: the cluster stays as it is.
+        self.mock_image_blocker.return_value = 'replace those nodes first'
+
+        response, _ = self._replace_image()
+
+        self.assertEqual(409, response.status_code)
+        self.assertIn('replace those nodes first',
+                      response.json['errors'][0]['detail'])
+        self.assertEqual('new_image',
+                         self.mock_image_blocker.call_args[0][1].image_id)
+        self.mock_ng_update.assert_not_called()
+
+    def test_replace_image_id_by_its_other_reference_changes_nothing(self):
+        self.nodegroup.image_id = 'new-image-id'
+        self.nodegroup.save()
+
+        response, _ = self._replace_image()
+
+        self.assertEqual(202, response.status_code)
+        self.mock_image_blocker.assert_not_called()
+        self.assertEqual('new-image-id',
+                         self.mock_ng_update.call_args[0][1].image_id)
+        self.assertFalse(self.mock_ng_update.call_args[1]['resume_image'])
+
+    def _record_image(self, status):
+        self.nodegroup.image_id = 'new-image-id'
+        self.nodegroup.status = status
+        self.nodegroup.save()
+
+    def test_replace_image_id_of_a_failed_pool_takes_its_roll_up_again(self):
+        self._record_image('UPDATE_FAILED')
+
+        response, _ = self._replace_image()
+
+        self.assertEqual(202, response.status_code)
+        self.mock_image_blocker.assert_not_called()
+        self.assertTrue(self.mock_ng_update.call_args[1]['resume_image'])
+
+    def test_failed_pool_resumes_only_when_its_image_is_named(self):
+        self._record_image('UPDATE_FAILED')
+
+        response = self.patch_json(self.url + self.nodegroup.uuid,
+                                   [{'path': '/max_node_count', 'value': 4,
+                                     'op': 'replace'}])
+
+        self.assertEqual(202, response.status_code)
+        self.assertFalse(self.mock_ng_update.call_args[1]['resume_image'])
+
+    def test_resumed_image_roll_with_flavor_rejected(self):
+        self._record_image('UPDATE_FAILED')
+
+        with mock.patch('magnum.api.attr_validator.validate_flavor'):
+            response, _ = self._replace_image(extra=[
+                {'path': '/flavor_id', 'value': 'new_flavor',
+                 'op': 'replace'}])
+
+        self.assertEqual(400, response.status_code)
+        self.mock_ng_update.assert_not_called()
+
+    def test_replace_image_id_of_a_pool_being_updated_rejected(self):
+        self.nodegroup.status = 'UPDATE_IN_PROGRESS'
+        self.nodegroup.save()
+
+        response, _ = self._replace_image()
+
+        self.assertEqual(409, response.status_code)
+        self.assertIn('is being updated',
+                      response.json['errors'][0]['detail'])
+        self.mock_image_blocker.assert_not_called()
+        self.mock_ng_update.assert_not_called()
+
+    def test_network_driver_label_of_a_nodegroup_rejected(self):
+        # An upgrade would take it for the cluster's, unchecked.
+        response = self.patch_json(
+            self.url + self.nodegroup.uuid,
+            [{'path': '/labels/network_driver', 'op': 'add',
+              'value': 'cilium'}], expect_errors=True)
+
+        self.assertEqual(409, response.status_code)
+        self.assertIn('network_driver is set on the cluster',
+                      response.json['errors'][0]['detail'])
+        self.mock_ng_update.assert_not_called()
+
+    def test_replace_image_id_of_another_distro_rejected(self):
+        response, _ = self._replace_image(os_distro='other-os')
+
+        self.assertEqual(400, response.status_code)
+        self.mock_ng_update.assert_not_called()
+
+    def test_replace_image_id_of_a_private_image_rejected(self):
+        response, _ = self._replace_image(visibility='private')
+
+        self.assertEqual(400, response.status_code)
+        self.mock_ng_update.assert_not_called()
+
+    def test_replace_image_id_of_masters_rejected(self):
+        masters = obj_utils.create_test_nodegroup(
+            self.context, cluster_id=self.cluster.uuid, is_default=False,
+            role='master', name='masters', uuid=uuidutils.generate_uuid(),
+            id=self.nodegroup.id + 100)
+
+        response, _ = self._replace_image(nodegroup=masters)
+
+        self.assertEqual(409, response.status_code)
+        self.mock_ng_update.assert_not_called()
+
+    def test_replace_image_id_with_flavor_rejected(self):
+        with mock.patch('magnum.api.attr_validator.validate_flavor'):
+            response, _ = self._replace_image(extra=[
+                {'path': '/flavor_id', 'value': 'new_flavor',
+                 'op': 'replace'}])
+
+        self.assertEqual(400, response.status_code)
+        self.mock_ng_update.assert_not_called()
+
+    def test_replace_image_id_with_resize_rejected(self):
+        response, _ = self._replace_image(extra=[
+            {'path': '/min_node_count', 'value': 4, 'op': 'replace'}])
+
+        self.assertEqual(400, response.status_code)
+
+    def test_replace_image_id_unknown_image_rejected(self):
+        with mock.patch('magnum.api.attr_validator.validate_image',
+                        side_effect=exception.ImageNotFound(
+                            image_id='new_image')):
+            response = self.patch_json(self.url + self.nodegroup.uuid,
+                                       [{'path': '/image_id',
+                                         'value': 'new_image',
+                                         'op': 'replace'}],
+                                       expect_errors=True)
+
+        self.assertEqual(400, response.status_code)
+        self.mock_ng_update.assert_not_called()
 
     @mock.patch('oslo_utils.timeutils.utcnow')
     def test_remove_ok(self, mock_utcnow):

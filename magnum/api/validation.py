@@ -24,13 +24,15 @@ from magnum.common import clients
 from magnum.common import exception
 import magnum.conf
 from magnum.drivers.common import driver
+from magnum.drivers.heat import k8s_template_def as k8s_tdef
 from magnum.i18n import _
 from magnum import objects
 
 CONF = magnum.conf.CONF
 
 cluster_update_allowed_properties = set(['node_count', 'health_status',
-                                         'health_status_reason', 'labels'])
+                                         'health_status_reason', 'labels',
+                                         'floating_ip_enabled'])
 federation_update_allowed_properties = set(['member_ids', 'properties'])
 
 
@@ -239,6 +241,66 @@ def validate_cluster_properties(delta):
         raise exception.InvalidParameterValue(err=err)
 
 
+def validate_cluster_network_driver(cluster_template, labels, current=None,
+                                    stored_label=None):
+    """Reject a network driver the nodes could not converge to.
+
+    ``labels`` and ``cluster_template`` describe the cluster as requested;
+    ``current`` is the driver a running cluster is on, None on create.
+    Cilium replaces flannel in place, and nothing leads back.
+
+    ``stored_label`` is the label the request did not choose: the one a
+    running cluster carries already, on create the template's own. A value
+    set before the label selected a driver stays as it is, ignored.
+    """
+    if cluster_template.coe != 'kubernetes':
+        return
+    labels = labels or {}
+    label = labels.get('network_driver')
+    if label and label != stored_label:
+        if label not in k8s_tdef.LABEL_NETWORK_DRIVERS:
+            raise exception.InvalidParameterValue(_(
+                "The network_driver label supports %(drivers)s, not "
+                "'%(driver)s'.") % {
+                    'drivers': ', '.join(k8s_tdef.LABEL_NETWORK_DRIVERS),
+                    'driver': label})
+        if (cluster_template.network_driver not in
+                k8s_tdef.LABEL_NETWORK_DRIVERS):
+            raise exception.InvalidParameterValue(_(
+                "The network_driver label cannot replace the template's "
+                "'%s' driver.") % cluster_template.network_driver)
+        Validator.get_coe_validator('kubernetes').validate_network_driver(
+            label)
+    driver = k8s_tdef.network_driver(labels, cluster_template)
+
+    if current and current != driver and (
+            (current, driver) != ('flannel', 'cilium')):
+        raise exception.InvalidParameterValue(_(
+            "A cluster cannot move from network driver '%(current)s' to "
+            "'%(driver)s': only flannel to cilium is supported.") % {
+                'current': current, 'driver': driver})
+
+    if driver != 'cilium':
+        return
+    template_labels = cluster_template.labels or {}
+    kube_tag = labels.get('kube_tag') or template_labels.get('kube_tag')
+    minor = k8s_tdef.kube_minor(kube_tag)
+    # A version that cannot be read is refused as well: the nodes refuse
+    # it, and nothing leads back to flannel by then.
+    if minor is None or minor < k8s_tdef.CILIUM_MIN_KUBE_MINOR:
+        raise exception.InvalidParameterValue(_(
+            "Network driver cilium needs Kubernetes 1.%(minor)s or newer, "
+            "the cluster runs %(tag)s.") % {
+                'minor': k8s_tdef.CILIUM_MIN_KUBE_MINOR,
+                'tag': kube_tag or _('a version its kube_tag does not name')})
+    backend = (labels.get('flannel_backend') or
+               template_labels.get('flannel_backend') or 'vxlan')
+    if current == 'flannel' and backend != 'vxlan':
+        raise exception.InvalidParameterValue(_(
+            "A cluster moves to cilium only from flannel on its vxlan "
+            "backend, this one runs %s.") % backend)
+
+
 def validate_federation_properties(delta):
 
     update_disallowed_properties = delta - federation_update_allowed_properties
@@ -323,7 +385,7 @@ class Validator(object):
 
 class K8sValidator(Validator):
 
-    supported_network_drivers = ['flannel', 'calico']
+    supported_network_drivers = ['flannel', 'calico', 'cilium']
     supported_server_types = ['vm', 'bm']
     allowed_network_drivers = (
         CONF.cluster_template.kubernetes_allowed_network_drivers)

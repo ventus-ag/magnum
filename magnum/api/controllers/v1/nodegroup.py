@@ -182,6 +182,47 @@ def _validate_version_skew(cluster, nodegroup_labels):
                   "range of +/-1 minor version" % (cluster_tag, ng_tag)))
 
 
+def _validate_image_change(context, cluster, nodegroup, old_image):
+    """Fail fast on an image the pool cannot be rebuilt onto.
+
+    The change rides a parameters-only stack update: refused there, it
+    fails the nodegroup and its cluster. Returns False, and keeps the old
+    reference, when the request names the image the pool is on already.
+    """
+    def invalid(expl):
+        return exception.NodeGroupInvalidInput(
+            attr='image_id', nodegroup=nodegroup.name, expl=expl)
+
+    if nodegroup.role == 'master':
+        raise invalid("the image of a master nodegroup cannot be changed")
+    if not nodegroup.image_id:
+        raise invalid("a nodegroup needs an image")
+    template = cluster.cluster_template
+    if not nodegroup.is_default:
+        template = _nodegroup_template(cluster, nodegroup.labels)
+    found = attr_validator.validate_node_image(
+        context, nodegroup.image_id, template, nodegroup.flavor_id)
+    if old_image in (found.get('id'), found.get('name')):
+        nodegroup.image_id = old_image
+        return False
+    if str(nodegroup.status).endswith('IN_PROGRESS'):
+        # A second update would cancel the one that is running.
+        raise invalid("the nodegroup is being updated; change its image "
+                      "once that has finished")
+    blocker = pecan.request.rpcapi.nodegroup_image_blocker(cluster, nodegroup)
+    if blocker:
+        raise invalid(blocker)
+    return True
+
+
+def _nodegroup_template(cluster, labels):
+    """Cluster template an extra nodegroup renders its nodes from."""
+    template_id = (labels or {}).get('cluster_template_id')
+    if not template_id:
+        return cluster.cluster_template
+    return api_utils.get_resource('ClusterTemplate', template_id)
+
+
 class NodeGroup(base.APIBase):
     """API representation of a Node group.
 
@@ -314,14 +355,15 @@ class NodeGroupPatchType(types.JsonPatchType):
 
     @staticmethod
     def internal_attrs():
-        # Allow updating min/max_node_count, labels and flavor_id. labels
-        # carry the per-nodegroup node_labels/node_taints node metadata;
-        # flavor_id drives an in-place Nova resize of the pool. Both reach
-        # the nodegroup stack as parameters-only updates (the heat driver
-        # pushes the changed value; see _sync_nodegroup_params).
+        # Allow updating min/max_node_count, labels, flavor_id and image_id.
+        # labels carry the per-nodegroup node_labels/node_taints node
+        # metadata; flavor_id drives an in-place Nova resize of the pool and
+        # image_id an in-place rebuild. All reach the nodegroup stack as
+        # parameters-only updates (the heat driver pushes the changed value;
+        # see _sync_nodegroup_params).
         internal_attrs = ["/name", "/cluster_id", "/project_id",
                           "/docker_volume_size",
-                          "/image_id", "/node_addresses", "/node_count",
+                          "/node_addresses", "/node_count",
                           "/role", "/is_default", "/stack_id", "/status",
                           "/status_reason", "/version"]
         return types.JsonPatchType.internal_attrs() + internal_attrs
@@ -461,8 +503,6 @@ class NodeGroupController(base.Controller):
             # down the master path (etcd join, apiserver) inside a worker
             # nodegroup.
             raise exception.CreateMasterNodeGroup()
-        if nodegroup.image_id is None or nodegroup.image_id == wtypes.Unset:
-            nodegroup.image_id = cluster.cluster_template.image_id
         if nodegroup.flavor_id is None or nodegroup.flavor_id == wtypes.Unset:
             nodegroup.flavor_id = cluster.flavor_id
         if nodegroup.labels is None or nodegroup.labels == wtypes.Unset:
@@ -477,6 +517,13 @@ class NodeGroupController(base.Controller):
 
         _validate_version_skew(cluster, nodegroup.labels)
         _validate_node_metadata(nodegroup.name, nodegroup.labels)
+        template = _nodegroup_template(cluster, nodegroup.labels)
+        if nodegroup.image_id is None or nodegroup.image_id == wtypes.Unset:
+            nodegroup.image_id = template.image_id
+        elif nodegroup.image_id != template.image_id:
+            # Only an image picked in place of the template's is checked.
+            attr_validator.validate_node_image(
+                context, nodegroup.image_id, template, nodegroup.flavor_id)
 
         nodegroup_dict = nodegroup.as_dict()
         nodegroup_dict['cluster_id'] = cluster.uuid
@@ -499,8 +546,9 @@ class NodeGroupController(base.Controller):
         """
         cluster = _get_cluster_resource(cluster_id,
                                         'nodegroup:update_all_projects')
-        nodegroup, needs_resize, labels_changed, flavor_changed = self._patch(
-            cluster, nodegroup_id, patch)
+        (nodegroup, needs_resize, labels_changed, flavor_changed,
+         image_changed, image_resumed) = self._patch(cluster, nodegroup_id,
+                                                     patch)
         if needs_resize and (labels_changed or flavor_changed):
             # labels and flavor_id each ride a params-only stack update while
             # a resize changes the group size; combining them in one heat
@@ -511,13 +559,21 @@ class NodeGroupController(base.Controller):
             raise exception.InvalidParameterValue(
                 "labels and flavor_id cannot be updated together with a node "
                 "count change; update them in separate requests")
+        if (image_changed or image_resumed) and (
+                needs_resize or labels_changed or flavor_changed):
+            # An image change rebuilds every node of the pool; it gets a
+            # stack update of its own.
+            raise exception.InvalidParameterValue(
+                "image_id cannot be updated together with labels, flavor_id "
+                "or a node count change; update them in separate requests")
         if needs_resize:
             pecan.request.rpcapi.cluster_resize_async(
                 cluster, nodegroup.node_count, None, nodegroup)
         else:
             # Params-only path: converges node metadata and/or flavor_id onto
             # the nodegroup stack (see driver.update_nodegroup).
-            pecan.request.rpcapi.nodegroup_update_async(cluster, nodegroup)
+            pecan.request.rpcapi.nodegroup_update_async(
+                cluster, nodegroup, resume_image=image_resumed)
         return NodeGroup.convert(nodegroup)
 
     @base.Controller.api_version("1.9")
@@ -544,6 +600,7 @@ class NodeGroupController(base.Controller):
         nodegroup = objects.NodeGroup.get(context, cluster.uuid, nodegroup_id)
         old_node_count = nodegroup.node_count
         old_flavor = nodegroup.flavor_id
+        old_image = nodegroup.image_id
         old_labels = dict(nodegroup.labels or {})
 
         try:
@@ -576,6 +633,14 @@ class NodeGroupController(base.Controller):
 
         labels_changed = dict(nodegroup.labels or {}) != old_labels
         if labels_changed:
+            # An upgrade builds the cluster's labels from those of its
+            # default nodegroups, past every check of a cluster update.
+            if ((nodegroup.labels or {}).get('network_driver') !=
+                    old_labels.get('network_driver')):
+                raise exception.NodeGroupInvalidInput(
+                    attr='labels', nodegroup=nodegroup.name,
+                    expl='network_driver is set on the cluster, not on a '
+                         'nodegroup')
             # kube_tag can ride a labels patch — keep the version-skew guard.
             _validate_version_skew(cluster, nodegroup.labels)
             _validate_node_metadata(nodegroup.name, nodegroup.labels)
@@ -589,5 +654,16 @@ class NodeGroupController(base.Controller):
             osc = clients.OpenStackClients(context)
             attr_validator.validate_flavor(osc, nodegroup.flavor_id)
 
+        image_changed = (nodegroup.image_id != old_image and
+                         _validate_image_change(context, cluster, nodegroup,
+                                                old_image))
+        # Naming the image a pool records already, after its update failed,
+        # asks for the roll to be taken up where it stopped.
+        image_resumed = (
+            not image_changed and nodegroup.role != 'master'
+            and nodegroup.status == fields.ClusterStatus.UPDATE_FAILED
+            and any(p['path'] == '/image_id' for p in patch))
+
         needs_resize = nodegroup.node_count != old_node_count
-        return nodegroup, needs_resize, labels_changed, flavor_changed
+        return (nodegroup, needs_resize, labels_changed, flavor_changed,
+                image_changed, image_resumed)

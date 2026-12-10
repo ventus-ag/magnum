@@ -297,6 +297,101 @@ class TestPatch(api_base.FunctionalTest):
         cluster.save()
         return cluster
 
+    def test_replace_worker_image_label_rejected(self):
+        # The label is read once, at creation: accepting it later would
+        # record an image no node runs.
+        response = self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid,
+            [{'path': '/labels/worker_image_id', 'op': 'add',
+              'value': 'fcos-45'}],
+            expect_errors=True)
+
+        self.assertEqual(400, response.status_code)
+        self.assertIn('worker nodegroup',
+                      response.json['errors'][0]['detail'])
+        self.mock_cluster_update.assert_not_called()
+
+    def _patch_network_driver(self, driver, kube_tag='v1.30.10', **labels):
+        """Ask a cluster on a flannel Kubernetes template for a driver."""
+        template = obj_utils.create_test_cluster_template(
+            self.context, id=2, uuid=uuidutils.generate_uuid(), name='k8s',
+            coe='kubernetes', network_driver='flannel',
+            labels={'kube_tag': kube_tag})
+        cluster = obj_utils.create_test_cluster(
+            self.context, id=2, uuid=uuidutils.generate_uuid(), name='k8s',
+            cluster_template_id=template.uuid, coe='kubernetes',
+            labels=labels)
+        return self.patch_json(
+            '/clusters/%s' % cluster.uuid,
+            [{'path': '/labels/network_driver', 'op': 'add',
+              'value': driver}],
+            headers={'OpenStack-API-Version': 'container-infra 1.3'},
+            expect_errors=True)
+
+    def test_network_driver_label_moves_a_cluster_to_cilium(self):
+        self.mock_cluster_update.side_effect = None
+
+        response = self._patch_network_driver('cilium')
+
+        self.assertEqual(202, response.status_code)
+        self.mock_cluster_update.assert_called_once()
+
+    def test_network_driver_label_does_not_lead_back_to_flannel(self):
+        response = self._patch_network_driver('flannel',
+                                              network_driver='cilium')
+
+        self.assertEqual(400, response.status_code)
+        self.assertIn('only flannel to cilium',
+                      response.json['errors'][0]['detail'])
+        self.mock_cluster_update.assert_not_called()
+
+    def test_network_driver_cilium_needs_its_kubernetes(self):
+        response = self._patch_network_driver('cilium', kube_tag='v1.29.14')
+
+        self.assertEqual(400, response.status_code)
+        self.assertIn('needs Kubernetes 1.30',
+                      response.json['errors'][0]['detail'])
+        self.mock_cluster_update.assert_not_called()
+
+    def _patch_floating_ips(self, *more, **change):
+        self.mock_cluster_update.side_effect = None
+        change = dict({'path': '/floating_ip_enabled', 'op': 'replace',
+                       'value': False}, **change)
+        return self.patch_json(
+            '/clusters/%s' % self.cluster_obj.uuid, [change] + list(more),
+            headers={'OpenStack-API-Version': 'container-infra 1.3'},
+            expect_errors=True)
+
+    def test_floating_ips_are_switched_on_a_running_cluster(self):
+        response = self._patch_floating_ips()
+
+        self.assertEqual(202, response.status_code)
+        cluster = self.mock_cluster_update.call_args[0][0]
+        self.assertEqual({'floating_ip_enabled'}, cluster.obj_what_changed())
+        self.assertFalse(cluster.floating_ip_enabled)
+
+    def test_floating_ips_are_switched_by_the_word_the_client_sends(self):
+        # openstack coe cluster update ... replace floating_ip_enabled=false
+        response = self._patch_floating_ips(value='false')
+
+        self.assertEqual(202, response.status_code)
+        cluster = self.mock_cluster_update.call_args[0][0]
+        self.assertIs(False, cluster.floating_ip_enabled)
+
+    def test_floating_ips_are_switched_to_true_or_false_only(self):
+        for change in ({'value': 'maybe'}, {'value': None}, {'op': 'remove'}):
+            response = self._patch_floating_ips(**change)
+
+            self.assertEqual(400, response.status_code, change)
+        self.mock_cluster_update.assert_not_called()
+
+    def test_floating_ips_are_switched_on_their_own(self):
+        response = self._patch_floating_ips(
+            {'path': '/node_count', 'op': 'replace', 'value': 5})
+
+        self.assertEqual(400, response.status_code)
+        self.mock_cluster_update.assert_not_called()
+
     @mock.patch('oslo_utils.timeutils.utcnow')
     def test_replace_ok(self, mock_utcnow):
         new_node_count = 4
@@ -894,6 +989,67 @@ class TestPost(api_base.FunctionalTest):
         self.assertEqual(202, response.status_int)
         cluster, timeout = self.mock_cluster_create.call_args
         self.assertEqual({'key': 'value'}, cluster[0].labels)
+
+    def _post_on_kubernetes(self, labels):
+        # The default test template is a swarm one this fork has no driver
+        # for.
+        self.k8s_template = obj_utils.create_test_cluster_template(
+            self.context, uuid=uuidutils.generate_uuid(), id=2, name='k8s',
+            coe='kubernetes', cluster_distro='fedora-coreos',
+            network_driver='flannel')
+        bdict = apiutils.cluster_post_data(
+            cluster_template_id=self.k8s_template.uuid)
+        bdict['labels'] = labels
+        return self.post_json('/clusters', bdict, expect_errors=True)
+
+    @mock.patch.object(attr_validator, 'validate_node_image')
+    def test_create_cluster_with_a_worker_image(self, validate):
+        response = self._post_on_kubernetes({'worker_image_id': 'fcos-45'})
+
+        self.assertEqual(202, response.status_int)
+        args = validate.call_args[0]
+        self.assertEqual('fcos-45', args[1])
+        self.assertEqual(self.k8s_template.uuid, args[2].uuid)
+        self.assertEqual(self.mock_cluster_create.call_args[0][0].flavor_id,
+                         args[3])
+
+    @mock.patch.object(
+        attr_validator, 'validate_node_image',
+        side_effect=exception.InvalidParameterValue('not public'))
+    def test_create_cluster_with_an_unusable_worker_image(self, validate):
+        response = self._post_on_kubernetes({'worker_image_id': 'fcos-45'})
+
+        self.assertEqual(400, response.status_int)
+        self.mock_cluster_create.assert_not_called()
+
+    @mock.patch.object(attr_validator, 'validate_node_image')
+    def test_create_cluster_with_the_template_image_as_worker_image(
+            self, validate):
+        # db_utils gives every test template the same image.
+        response = self._post_on_kubernetes(
+            {'worker_image_id': self.cluster_template.image_id})
+
+        self.assertEqual(202, response.status_int)
+        validate.assert_not_called()
+
+    def test_create_cluster_on_cilium(self):
+        response = self._post_on_kubernetes({'network_driver': 'cilium',
+                                             'kube_tag': 'v1.30.10'})
+
+        self.assertEqual(202, response.status_int)
+
+    def test_create_cluster_on_cilium_with_an_old_kubernetes(self):
+        response = self._post_on_kubernetes({'network_driver': 'cilium',
+                                             'kube_tag': 'v1.29.14'})
+
+        self.assertEqual(400, response.status_int)
+        self.mock_cluster_create.assert_not_called()
+
+    def test_create_cluster_with_an_unknown_network_driver_label(self):
+        response = self._post_on_kubernetes({'network_driver': 'calico'})
+
+        self.assertEqual(400, response.status_int)
+        self.mock_cluster_create.assert_not_called()
 
     def test_create_cluster_without_docker_volume_size(self):
         bdict = apiutils.cluster_post_data()

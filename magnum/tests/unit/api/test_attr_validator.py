@@ -286,6 +286,74 @@ class TestAttrValidator(base.BaseTestCase):
                           attr_validator.validate_image,
                           mock_os_cli, 'fedora-21-atomic-5')
 
+    def _validate_node_image(self, image, is_admin=False, flavor_disk=40,
+                             template_image=None):
+        image = dict({'id': 'image-id', 'name': 'fcos-45',
+                      'os_distro': 'fedora-coreos',
+                      'visibility': 'public'}, **image)
+        template = mock.MagicMock(cluster_distro='fedora-coreos',
+                                  image_id='fcos-44')
+        context = mock.MagicMock(is_admin=is_admin)
+        flavor = mock.MagicMock(id='flavor-id', disk=flavor_disk)
+        flavor.name = 'm1.small'
+
+        def glance(manager, ref, kind):
+            # The template refers to its image by the name fcos-44.
+            if ref != 'fcos-44':
+                return image
+            if template_image is None:
+                raise exception.ResourceNotFound(name=kind, id=ref)
+            return template_image
+        with mock.patch('magnum.common.clients.OpenStackClients') as cli, \
+                mock.patch('magnum.api.utils.get_openstack_resource',
+                           side_effect=glance):
+            cli.return_value.nova.return_value.flavors.list.return_value = [
+                flavor]
+            return attr_validator.validate_node_image(
+                context, 'fcos-45', template, 'm1.small')
+
+    def test_validate_node_image_accepts_a_public_image_of_the_distro(self):
+        self.assertEqual('fcos-45', self._validate_node_image({})['name'])
+
+    def test_validate_node_image_rejects_another_distro(self):
+        self.assertRaises(exception.InvalidParameterValue,
+                          self._validate_node_image, {'os_distro': 'ubuntu'})
+
+    def test_validate_node_image_rejects_an_image_nova_cannot_boot(self):
+        self._validate_node_image({'status': 'active'})
+        self.assertRaises(exception.InvalidParameterValue,
+                          self._validate_node_image,
+                          {'status': 'deactivated'})
+
+    def test_validate_node_image_rejects_a_private_image(self):
+        self.assertRaises(exception.InvalidParameterValue,
+                          self._validate_node_image,
+                          {'visibility': 'private'})
+
+    def test_validate_node_image_lets_an_admin_use_a_private_image(self):
+        self._validate_node_image({'visibility': 'private'}, is_admin=True)
+
+    def test_validate_node_image_accepts_the_template_image_as_is(self):
+        self._validate_node_image(
+            {'visibility': 'private', 'name': 'fcos-44'},
+            template_image={'id': 'image-id', 'os_distro': 'fedora-coreos'})
+        self._validate_node_image({'visibility': 'shared', 'id': 'fcos-44'})
+
+    def test_validate_node_image_knows_the_template_image_by_its_id(self):
+        # Anyone may upload an image under the name the template uses.
+        self.assertRaises(
+            exception.InvalidParameterValue, self._validate_node_image,
+            {'visibility': 'private', 'name': 'fcos-44'},
+            template_image={'id': 'the-real-one',
+                            'os_distro': 'fedora-coreos'})
+        self.assertRaises(exception.InvalidParameterValue,
+                          self._validate_node_image,
+                          {'visibility': 'private', 'name': 'fcos-44'})
+
+    def test_validate_node_image_rejects_a_flavor_with_a_small_disk(self):
+        self.assertRaises(exception.InvalidParameterValue,
+                          self._validate_node_image, {'min_disk': 50})
+
     @mock.patch('magnum.common.clients.OpenStackClients')
     def test_validate_os_resources_with_invalid_flavor(self,
                                                        mock_os_cli):

@@ -159,7 +159,8 @@ They are loosely grouped as: mandatory, infrastructure, COE specific.
   ===========  =================  ========
   COE           Network-Driver    Default
   ===========  =================  ========
-  Kubernetes   flannel, calico    flannel
+  Kubernetes   flannel, calico,   flannel
+               cilium
   Swarm        docker, flannel    flannel
   Mesos        docker             docker
   ===========  =================  ========
@@ -1545,6 +1546,25 @@ _`master_lb_floating_ip_enabled`
   nodes. This label only takes effect when the template property
   ``master_lb_enabled`` is set. If not specified, the default value is the same
   as template property ``floating_ip_enabled``.
+
+  ``floating_ip_enabled`` itself can be replaced on a running Kubernetes
+  cluster, on its own::
+
+    openstack coe cluster update <cluster> replace floating_ip_enabled=false
+
+  Every stack of the cluster keeps its template and gains or loses only the
+  floating IPs. Heat applies the change to all nodes at once, whatever the
+  batch size of the last upgrade. Without floating IPs the nodes leave the
+  cluster network through its router, under the address of the router, and
+  the API answers on its private address unless this label keeps the
+  floating IP of the load balancer. The router must translate their
+  addresses (``enable_snat``, the default). Nodepools made while the API had
+  a floating IP reach it there: they are moved to the private address in an
+  update of their own before the floating IPs go. Floating IPs that are
+  given back are new addresses: the masters sign them into their
+  certificates and restart the control plane together, so the API is away
+  for a moment. Clusters created before the node reconciler are refused
+  until they are upgraded.
 
 _`master_lb_allowed_cidrs`
   A CIDR list which can be used to control the access for the load balancer of

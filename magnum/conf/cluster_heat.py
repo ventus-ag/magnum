@@ -119,7 +119,22 @@ cluster_heat_opts = [
                      '(a first old->new migration can take 30 minutes; 90 or '
                      'more is a safe starting point). Set too low, this will '
                      'clear locks out from under a live traversal and corrupt '
-                     'an in-flight create or update.'))
+                     'an in-flight create or update.')),
+    cfg.BoolOpt('verify_boot_config_before_rebuild',
+                default=True,
+                help=('Before a worker image change rebuilds servers in '
+                      'place, read each server\'s stored user data (admin '
+                      'Nova, microversion 2.3) and leave the image alone '
+                      'when any server predates the boot configuration '
+                      'current images need. A rebuilt server boots with its '
+                      'original user data, so such a node would never report '
+                      'back to Heat. A server whose user data Nova does not '
+                      'return counts as outdated: worker images then stay as '
+                      'they are. Disabling the check rebuilds every server '
+                      'whatever its age, and one that predates the boot '
+                      'configuration is lost to its cluster until it is '
+                      'replaced; disable it only on a cloud that has no such '
+                      'worker left.'))
 ]
 
 

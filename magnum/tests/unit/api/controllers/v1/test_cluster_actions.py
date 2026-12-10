@@ -296,3 +296,65 @@ class TestClusterUpgrade(api_base.FunctionalTest):
                                   headers=HEADERS,
                                   expect_errors=True)
         self.assertEqual(409, response.status_code)
+
+
+class TestClusterUpgradeNetworkDriver(api_base.FunctionalTest):
+    """The network driver an upgrade leaves a Kubernetes cluster on."""
+
+    def setUp(self):
+        super(TestClusterUpgradeNetworkDriver, self).setUp()
+        p = mock.patch.object(rpcapi.API, 'cluster_upgrade')
+        self.mock_cluster_upgrade = p.start()
+        self.addCleanup(p.stop)
+
+    def _template(self, id, network_driver, kube_tag):
+        return obj_utils.create_test_cluster_template(
+            self.context, uuid=uuidutils.generate_uuid(), id=id,
+            name='template-%d' % id, coe='kubernetes',
+            network_driver=network_driver, labels={'kube_tag': kube_tag})
+
+    def _upgrade(self, labels, driver, kube_tag, to_driver, to_kube_tag):
+        current = self._template(1, driver, kube_tag)
+        target = self._template(2, to_driver, to_kube_tag)
+        cluster = obj_utils.create_test_cluster(
+            self.context, cluster_template_id=current.uuid, labels=labels)
+        return self.post_json(
+            '/clusters/%s/actions/upgrade' % cluster.uuid,
+            {"cluster_template": target.uuid}, headers=HEADERS,
+            expect_errors=True).status_code
+
+    def test_upgrade_onto_a_cilium_template(self):
+        self.assertEqual(202, self._upgrade(
+            {}, 'flannel', 'v1.29.14', 'cilium', 'v1.30.10'))
+
+    def test_upgrade_onto_a_cilium_template_with_an_old_kubernetes(self):
+        self.assertEqual(400, self._upgrade(
+            {}, 'flannel', 'v1.28.4', 'cilium', 'v1.29.14'))
+        self.mock_cluster_upgrade.assert_not_called()
+
+    def test_upgrade_of_a_cilium_cluster_onto_a_flannel_template(self):
+        # The driver keeps the cluster on Cilium.
+        self.assertEqual(202, self._upgrade(
+            {'network_driver': 'cilium', 'kube_tag': 'v1.30.10'},
+            'flannel', 'v1.30.10', 'flannel', 'v1.31.6'))
+
+    def test_upgrade_of_a_cilium_cluster_onto_a_calico_template(self):
+        # No label keeps Cilium over a template the label cannot override.
+        self.assertEqual(400, self._upgrade(
+            {'network_driver': 'cilium', 'kube_tag': 'v1.30.10'},
+            'flannel', 'v1.30.10', 'calico', 'v1.31.6'))
+        self.mock_cluster_upgrade.assert_not_called()
+
+    def test_upgrade_of_a_cilium_template_cluster_onto_a_calico_one(self):
+        self.assertEqual(400, self._upgrade(
+            {}, 'cilium', 'v1.30.10', 'calico', 'v1.31.6'))
+        self.mock_cluster_upgrade.assert_not_called()
+
+    def test_upgrade_of_a_cilium_cluster_one_minor_at_a_time(self):
+        self.assertEqual(400, self._upgrade(
+            {}, 'cilium', 'v1.31.6', 'cilium', 'v1.33.13'))
+        self.mock_cluster_upgrade.assert_not_called()
+
+    def test_upgrade_of_a_flannel_cluster_may_skip_minors(self):
+        self.assertEqual(202, self._upgrade(
+            {}, 'flannel', 'v1.28.4', 'flannel', 'v1.31.6'))

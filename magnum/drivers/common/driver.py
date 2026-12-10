@@ -229,6 +229,20 @@ class Driver(object):
         raise NotImplementedError("Subclasses must implement "
                                   "'delete_nodegroup'.")
 
+    def switch_floating_ips(self, context, cluster):
+        """Move the nodes to cluster.floating_ip_enabled.
+
+        Returns False when the stacks could only be prepared for it.
+        """
+
+        raise NotImplementedError("Subclasses must implement "
+                                  "'switch_floating_ips'.")
+
+    def nodegroup_image_blocker(self, context, cluster, nodegroup):
+        """Why the nodegroup cannot move to its requested image, or None."""
+
+        return None
+
     def get_monitor(self, context, cluster):
         """return the monitor with container data for this driver."""
 

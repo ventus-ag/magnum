@@ -38,6 +38,7 @@ from magnum.common import exception
 from magnum.common import name_generator
 from magnum.common import policy
 import magnum.conf
+from magnum.drivers.heat import k8s_template_def
 from magnum.i18n import _
 from magnum import objects
 from magnum.objects import fields
@@ -554,6 +555,10 @@ class ClustersController(base.Controller):
                 labels.update(cluster.labels)
                 cluster.labels = labels
         cluster.labels = _normalize_auto_healing_labels(cluster.labels)
+        validation.validate_cluster_network_driver(
+            cluster_template, cluster.labels,
+            stored_label=(cluster_template.labels or {}).get(
+                'network_driver'))
 
         cinder_csi_enabled = cluster.labels.get('cinder_csi_enabled', True)
         if (cluster_template.volume_driver == 'cinder' and
@@ -576,6 +581,11 @@ class ClustersController(base.Controller):
             if (getattr(cluster, attr) == wtypes.Unset or
                     not getattr(cluster, attr)):
                 setattr(cluster, attr, getattr(cluster_template, attr))
+
+        worker_image = cluster.labels.get('worker_image_id')
+        if worker_image and worker_image != cluster_template.image_id:
+            attr_validator.validate_node_image(
+                context, worker_image, cluster_template, cluster.flavor_id)
 
         cluster_dict = cluster.as_dict()
 
@@ -682,6 +692,15 @@ class ClustersController(base.Controller):
 
         validation.validate_cluster_properties(delta)
 
+        if 'floating_ip_enabled' in delta:
+            # Every node reconciles for it at once: nothing rides along.
+            if (len(delta) > 1 or new_cluster.floating_ip_enabled
+                    not in (True, False)):
+                raise exception.InvalidParameterValue(_(
+                    "floating_ip_enabled is replaced on its own, by true or "
+                    "false."))
+            cluster.floating_ip_enabled = new_cluster.floating_ip_enabled
+
         # NOTE(brtknr): cluster.node_count is the size of the whole cluster
         # which includes non-default nodegroups. However cluster_update expects
         # node_count to be the size of the default_ng_worker therefore return
@@ -693,6 +712,17 @@ class ClustersController(base.Controller):
 
         labels_changed = 'labels' in delta
         if labels_changed:
+            template = cluster.cluster_template
+            validation.validate_cluster_network_driver(
+                template, new_cluster.labels,
+                k8s_template_def.network_driver(cluster.labels, template),
+                (cluster.labels or {}).get('network_driver'))
+            if ((new_cluster.labels or {}).get('worker_image_id') !=
+                    (cluster.labels or {}).get('worker_image_id')):
+                raise exception.InvalidParameterValue(_(
+                    "The worker_image_id label only names the image a "
+                    "cluster is created with; change the image_id of the "
+                    "worker nodegroup instead."))
             cluster.labels = new_cluster.labels
 
         return (cluster, node_count,
