@@ -198,6 +198,29 @@ class TestConductorUtils(base.TestCase):
         self._assert_for_user_project_domain_resource(result, context,
                                                       mock_resource)
 
+    @staticmethod
+    def _default_nodegroup_image(labels, is_master=False):
+        cluster = mock.MagicMock(
+            uuid='cluster-uuid', project_id='project', labels=labels,
+            docker_volume_size=20, flavor_id='m1.small',
+            master_flavor_id='m1.small')
+        cluster.cluster_template.image_id = 'fcos-44'
+        return utils._get_nodegroup_object(
+            mock.MagicMock(), cluster, 1, is_master=is_master).image_id
+
+    def test_default_nodegroups_boot_the_template_image(self):
+        self.assertEqual('fcos-44', self._default_nodegroup_image({}))
+        self.assertEqual('fcos-44', self._default_nodegroup_image(
+            {'worker_image_id': ''}))
+
+    def test_worker_image_label_reaches_the_default_workers_only(self):
+        labels = {'worker_image_id': 'fcos-45-scsi'}
+
+        self.assertEqual('fcos-45-scsi',
+                         self._default_nodegroup_image(labels))
+        self.assertEqual('fcos-44', self._default_nodegroup_image(
+            labels, is_master=True))
+
     @patch('magnum.conductor.utils.resource.Resource')
     def test_get_request_audit_info_with_none_domain_project_id(self,
                                                                 mock_resource):

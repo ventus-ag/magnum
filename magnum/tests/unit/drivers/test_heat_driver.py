@@ -15,6 +15,7 @@ import json
 from unittest import mock
 from unittest.mock import patch
 
+import eventlet
 from heatclient import exc as heatexc
 from oslo_utils import uuidutils
 
@@ -24,6 +25,7 @@ from magnum.drivers.heat import driver as heat_driver
 from magnum.drivers.heat import k8s_template_def as k8s_tdef
 from magnum.drivers.heat import template_def as heat_tdef
 from magnum.drivers.k8s_fedora_coreos_v1 import driver as k8s_coreos_dr
+from magnum.drivers.k8s_ubuntu_v1 import driver as k8s_ubuntu_dr
 from magnum import objects
 from magnum.objects.fields import ClusterStatus as cluster_status
 from magnum.tests import base
@@ -1218,6 +1220,91 @@ class TestMemberOwnedParams(base.TestCase):
                                        params, 'pool-stack', target)
         self.assertEqual('--explicit', params['kubelet_options'])
 
+    def _cni_carry(self, members, labels, target=None, params=None):
+        """network_driver a parent update of a flannel-template cluster gets.
+
+        ``members`` maps each master member, first to last, to the driver its
+        stack holds; None stands for members that cannot be read.
+        """
+        driver = DummyKubernetesDriver()
+        driver.definition.label_derived_params.return_value = frozenset(
+            ('network_driver',))
+        master = mock.MagicMock(role='master', stack_id='cluster-stack',
+                                is_default=True)
+        cluster = self._cluster(master)
+        cluster.labels = labels
+        cluster.cluster_template.network_driver = 'flannel'
+        osc = mock.MagicMock()
+        if members is None:
+            driver._get_nested_stack_ids = mock.MagicMock(
+                side_effect=heatexc.HTTPInternalServerError())
+        else:
+            driver._get_nested_stack_ids = mock.MagicMock(
+                return_value=list(members))
+            osc.heat.return_value.stacks.get.side_effect = (
+                lambda sid, **kw: mock.MagicMock(
+                    parameters={'network_driver': members[sid]}))
+        if target is None:
+            target = {'network_driver': 'flannel', 'number_of_minions': 2}
+        params = dict(params or {}, number_of_minions=3)
+        driver._preserve_member_params(mock.sentinel.ctx, osc, cluster,
+                                       params, 'cluster-stack', target)
+        return params.get('network_driver')
+
+    def test_preserve_member_params_keeps_cilium_once_a_master_holds_it(self):
+        # An update that failed half way left the first member, the last to
+        # roll, on the parent's stale flannel.
+        members = {'master-0': 'flannel', 'master-1': 'flannel',
+                   'master-2': 'cilium'}
+        self.assertEqual('cilium', self._cni_carry(
+            members, {'network_driver': 'cilium'}))
+        self.assertEqual('cilium', self._cni_carry(members, {}))
+
+    def test_preserve_member_params_never_starts_a_cni_switch(self):
+        # The label reached no node: a resize is not what moves the cluster.
+        members = {'master-0': 'flannel', 'master-1': 'flannel'}
+        self.assertEqual('flannel', self._cni_carry(
+            members, {'network_driver': 'cilium'}))
+
+    def test_preserve_member_params_takes_the_cni_from_the_record(self):
+        labels = {'network_driver': 'cilium'}
+        # The members cannot be read: the parent's stale copy must not win,
+        # whether or not the parent could be read either.
+        self.assertEqual('cilium', self._cni_carry(None, labels))
+        self.assertEqual('cilium', self._cni_carry(None, labels, target={}))
+        self.assertEqual('flannel', self._cni_carry(None, {}))
+
+        # A stack created before the parameter existed is not given it.
+        self.assertIsNone(self._cni_carry(
+            None, labels, target={'number_of_minions': 2}))
+        self.assertIsNone(self._cni_carry(
+            {'master-0': 'cilium'}, labels, target={'number_of_minions': 2}))
+
+    def test_preserve_member_params_leaves_the_callers_cni(self):
+        self.assertEqual('flannel', self._cni_carry(
+            {'master-0': 'cilium'}, {'network_driver': 'cilium'},
+            params={'network_driver': 'flannel'}))
+
+    def test_scan_master_members_reports_no_driver_it_only_half_read(self):
+        driver = DummyKubernetesDriver()
+        master = mock.MagicMock(role='master', stack_id='cluster-stack',
+                                is_default=True)
+        cluster = self._cluster(master)
+        driver._get_nested_stack_ids = mock.MagicMock(
+            return_value=['master-0', 'master-1'])
+        osc = mock.MagicMock()
+        osc.heat.return_value.stacks.get.side_effect = [
+            mock.MagicMock(parameters={'network_driver': 'flannel',
+                                       'ca_rotation_id': 'live'}),
+            heatexc.HTTPInternalServerError()]
+
+        first, rotation_id, drivers = driver._scan_master_members(
+            osc, cluster)
+
+        self.assertEqual('flannel', first['network_driver'])
+        self.assertEqual('live', rotation_id)
+        self.assertEqual(set(), drivers)
+
     def test_preserve_member_params_refreshes_hidden_ca_key(self):
         driver = DummyKubernetesDriver()
         driver.definition.label_derived_params.return_value = frozenset()
@@ -1279,7 +1366,9 @@ class TestMemberOwnedParams(base.TestCase):
             side_effect=lambda _osc, _parent, ng: (
                 ['master-0'] if ng is master else ['worker-0']))
 
+        self.assertFalse(driver.stack_update_accepted)
         driver.reconfigure_cluster(mock.sentinel.ctx, cluster)
+        self.assertTrue(driver.stack_update_accepted)
 
         updates = {c[0][0]: c[1] for c in
                    osc.heat.return_value.stacks.update.call_args_list}
@@ -1350,6 +1439,38 @@ class TestMemberOwnedParams(base.TestCase):
         self.assertEqual({'kubelet_options': '--pool-specific',
                           'os_autoupgrade_enabled': 'true'}, pool.labels)
         pool.save.assert_called_once_with()
+
+    def test_reconfigure_workers_moves_every_pool_to_the_new_cni(self):
+        driver = DummyKubernetesDriver()
+        driver.definition.label_derived_params.return_value = frozenset(
+            ('network_driver',))
+        osc = mock.MagicMock()
+        osc.heat.return_value.stacks.get.return_value = mock.MagicMock(
+            parameters={'network_driver': 'flannel',
+                        'reconciler_version': ''})
+        master = mock.MagicMock(role='master', stack_id='cluster-stack',
+                                is_default=True)
+        worker = mock.MagicMock(role='worker', stack_id='cluster-stack',
+                                is_default=True)
+        pool = mock.MagicMock(role='worker', stack_id='pool-stack',
+                              is_default=False, labels={})
+        cluster = self._cluster(master, worker, pool)
+        cluster.default_ng_worker = worker
+        cluster.labels = {'network_driver': 'cilium'}
+        driver._get_nested_stack_ids = mock.MagicMock(
+            side_effect=lambda osc, stack, ng: [stack + '-member'])
+        driver._get_update_timeout = mock.MagicMock(return_value=60)
+
+        driver._reconfigure_workers(osc, cluster,
+                                    {'network_driver': 'cilium'})
+
+        self.assertEqual(
+            [mock.call(member, existing=True,
+                       parameters={'network_driver': 'cilium'},
+                       timeout_mins=60, disable_rollback=True)
+             for member in ('cluster-stack-member', 'pool-stack-member')],
+            osc.heat.return_value.stacks.update.call_args_list)
+        self.assertEqual({'network_driver': 'cilium'}, pool.labels)
 
     def test_reconfigure_workers_skips_legacy_members(self):
         # A pre-reconciler (Ussuri) worker runs bash fragments: a params
@@ -1509,3 +1630,1177 @@ class TestDeprecatedParameterInjection(base.TestCase):
         self.assertIn('flannel_cni_tag', parsed['parameters'])
         self.assertEqual(
             'v1.1.2', parsed['parameters']['flannel_cni_tag']['default'])
+
+
+class TestUpgradeWorkerImage(base.TestCase):
+    """An upgrade moves workers onto an image the template newly brings."""
+
+    PARAMS = ('minion_image', 'master_image', 'update_max_batch_size',
+              'ca_rotation_id', 'is_upgrade', 'is_resize',
+              'timestamp_upgrade')
+    driver_module = k8s_coreos_dr
+
+    def setUp(self):
+        super(TestUpgradeWorkerImage, self).setUp()
+        self.driver = self.driver_module.Driver()
+        self.disk_bus = {}
+        self.deleted_images = set()
+        # Names that are one Glance image.
+        self.image_ids = {}
+        self.stale = []
+        self.template = mock.MagicMock(
+            uuid='new-template', image_id='fcos-new',
+            labels={'kube_tag': 'v1.31.6'})
+        self.worker = mock.MagicMock(
+            role='worker', is_default=True, labels={}, image_id='fcos-old',
+            stack_id='cluster-stack')
+        self.master = mock.MagicMock(
+            role='master', is_default=True, labels={}, image_id='fcos-old',
+            stack_id='cluster-stack')
+        self.pool = mock.MagicMock(
+            role='worker', is_default=False, labels={}, image_id='fcos-old',
+            stack_id='pool-stack')
+        self.cluster = mock.MagicMock(
+            uuid='cluster-uuid', labels={}, default_ng_worker=self.worker,
+            default_ng_master=self.master)
+        self.cluster.cluster_template.image_id = 'fcos-old'
+
+    def _upgrade(self, nodegroup, stack_image='fcos-old', max_batch_size=3,
+                 update_error=None, stack_status='UPDATE_COMPLETE',
+                 member_images=()):
+        osc = mock.MagicMock()
+        osc.heat.return_value.stacks.update.side_effect = update_error
+        if member_images is None:
+            osc.heat.return_value.resources.list.side_effect = RuntimeError(
+                'heat is down')
+        stacks = {
+            'member-%d' % index: mock.MagicMock(
+                parameters={'server_image': image})
+            for index, image in enumerate(member_images or ())}
+        stack = mock.MagicMock(
+            stack_status=stack_status,
+            parameters={'minion_image': stack_image,
+                        'master_image': 'fcos-old'})
+        osc.heat.return_value.stacks.get.side_effect = (
+            lambda stack_id, **kwargs: stacks.get(stack_id, stack))
+        osc.heat.return_value.resources.list.return_value = [
+            mock.MagicMock(physical_resource_id=member) for member in stacks]
+        osc.glance.return_value.images.list.side_effect = (
+            lambda filters: [{'id': self.image_ids.get(name, name),
+                              'hw_disk_bus': self.disk_bus.get(name)}
+                             for name in [filters['name']]
+                             if name not in self.deleted_images])
+        template = {'parameters': {name: {} for name in self.PARAMS}}
+        image_ng = nodegroup if nodegroup.role != 'master' else self.worker
+        extracted = ('kubecluster.yaml',
+                     {'minion_image': image_ng.image_id,
+                      'master_image': 'fcos-old'},
+                     [])
+        driver = self.driver
+        patches = [
+            mock.patch.object(driver, '_get_cluster_osc', return_value=osc),
+            mock.patch.object(driver, '_stale_boot_config_servers',
+                              side_effect=lambda *args: self.stale),
+            mock.patch.object(driver, '_extract_template_definition',
+                              return_value=extracted),
+            mock.patch.object(driver,
+                              '_extract_template_definition_for_nodegroup',
+                              return_value=extracted),
+            mock.patch.object(heat_driver.template_utils,
+                              'get_template_contents',
+                              return_value=({}, template)),
+            mock.patch.object(driver, '_get_env_files',
+                              return_value=([], {})),
+            mock.patch.object(
+                driver,
+                '_alias_resource_group_child_templates_for_rolling_migration',
+                return_value=(template, {})),
+            mock.patch.object(driver,
+                              '_pin_existing_child_templates_from_members'),
+            mock.patch.object(driver, '_recover_dropped_group_param_values',
+                              side_effect=lambda osc, stack, raw: raw),
+            mock.patch.object(driver, '_live_ca_rotation_id',
+                              return_value=None),
+            mock.patch.object(driver, '_prepare_stack_for_template_update'),
+            mock.patch.object(driver, '_get_update_timeout',
+                              return_value=60),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        driver.upgrade_cluster(mock.sentinel.ctx, self.cluster,
+                               self.template, max_batch_size, nodegroup)
+        _, update_kwargs = osc.heat.return_value.stacks.update.call_args
+        return update_kwargs['parameters']
+
+    def test_default_workers_take_the_template_image(self):
+        params = self._upgrade(self.worker)
+
+        self.assertEqual('fcos-new', params['minion_image'])
+        self.assertEqual('fcos-old', params['master_image'])
+        # A rebuild takes the node away: never more than one at a time.
+        self.assertEqual(1, params['update_max_batch_size'])
+        self.assertEqual('fcos-new', self.worker.image_id)
+        self.assertEqual('fcos-old', self.master.image_id)
+
+    def test_master_nodegroup_upgrade_reimages_the_default_workers(self):
+        params = self._upgrade(self.master)
+
+        self.assertEqual('fcos-new', params['minion_image'])
+        self.assertEqual('fcos-old', params['master_image'])
+        self.assertEqual('fcos-new', self.worker.image_id)
+        self.assertEqual('fcos-old', self.master.image_id)
+
+    def test_extra_pool_takes_the_template_image(self):
+        params = self._upgrade(self.pool)
+
+        self.assertEqual('fcos-new', params['minion_image'])
+        self.assertEqual('fcos-new', self.pool.image_id)
+        self.assertEqual('fcos-old', self.worker.image_id)
+
+    def test_pool_already_on_the_image_keeps_the_requested_batch_size(self):
+        self.worker.image_id = 'fcos-new'
+
+        params = self._upgrade(self.worker, stack_image='fcos-new')
+
+        self.assertEqual('fcos-new', params['minion_image'])
+        self.assertEqual(3, params['update_max_batch_size'])
+
+    def test_chosen_image_survives_a_template_that_kept_its_own(self):
+        self.worker.image_id = 'fcos-chosen'
+        self.template.image_id = 'fcos-old'
+
+        params = self._upgrade(self.worker, stack_image='fcos-chosen')
+
+        self.assertEqual('fcos-chosen', params['minion_image'])
+        self.assertEqual(3, params['update_max_batch_size'])
+        self.assertEqual('fcos-chosen', self.worker.image_id)
+
+    def test_chosen_image_follows_a_template_that_moved_its_own(self):
+        self.worker.image_id = 'fcos-chosen'
+
+        params = self._upgrade(self.worker, stack_image='fcos-chosen')
+
+        self.assertEqual('fcos-new', params['minion_image'])
+        self.assertEqual('fcos-new', self.worker.image_id)
+
+    def test_pool_on_another_disk_bus_keeps_its_image(self):
+        self.worker.image_id = 'fcos-scsi'
+        self.disk_bus['fcos-scsi'] = 'scsi'
+
+        params = self._upgrade(self.worker, stack_image='fcos-scsi')
+
+        self.assertEqual('fcos-scsi', params['minion_image'])
+        self.assertEqual(3, params['update_max_batch_size'])
+        self.assertEqual('fcos-scsi', self.worker.image_id)
+
+    def test_pool_whose_image_was_deleted_takes_the_template_image(self):
+        self.deleted_images.add('fcos-old')
+
+        params = self._upgrade(self.worker)
+
+        self.assertEqual('fcos-new', params['minion_image'])
+        self.assertEqual('fcos-new', self.worker.image_id)
+
+    def test_pool_with_a_server_a_rebuild_would_strand_keeps_its_image(self):
+        self.stale = ['node-0']
+
+        params = self._upgrade(self.worker)
+
+        self.assertEqual('fcos-old', params['minion_image'])
+        self.assertEqual('fcos-old', self.worker.image_id)
+
+    def test_pool_keeps_its_image_when_the_check_fails(self):
+        self.disk_bus = None
+
+        params = self._upgrade(self.worker)
+
+        self.assertEqual('fcos-old', params['minion_image'])
+        self.assertEqual('fcos-old', self.worker.image_id)
+
+    def test_pool_of_an_unresolvable_template_keeps_its_image(self):
+        self.pool.labels = {'cluster_template_id': 'gone'}
+        with mock.patch.object(
+                heat_driver.conductor_utils, 'retrieve_ct_by_name_or_uuid',
+                side_effect=exception.ClusterTemplateNotFound(
+                    clustertemplate='gone')):
+            params = self._upgrade(self.pool)
+
+        self.assertEqual('fcos-old', params['minion_image'])
+
+    def test_image_the_stack_does_not_run_yet_rolls_one_by_one(self):
+        self.worker.image_id = 'fcos-new'
+
+        params = self._upgrade(self.worker)
+
+        self.assertEqual('fcos-new', params['minion_image'])
+        self.assertEqual(1, params['update_max_batch_size'])
+
+    def test_retry_of_a_failed_update_rolls_one_by_one(self):
+        # Heat took the image, then failed part way through the pool.
+        self.worker.image_id = 'fcos-new'
+        self.cluster.cluster_template.image_id = 'fcos-new'
+
+        params = self._upgrade(self.worker, stack_image='fcos-new',
+                               stack_status='UPDATE_FAILED',
+                               member_images=('fcos-new', 'fcos-old'))
+
+        self.assertEqual('fcos-new', params['minion_image'])
+        self.assertEqual(1, params['update_max_batch_size'])
+
+    def test_retry_of_a_failure_that_left_no_image_behind_keeps_its_batch(
+            self):
+        self.worker.image_id = 'fcos-new'
+        self.cluster.cluster_template.image_id = 'fcos-new'
+
+        params = self._upgrade(self.worker, stack_image='fcos-new',
+                               stack_status='UPDATE_FAILED',
+                               member_images=('fcos-new', 'fcos-new'))
+
+        self.assertEqual(3, params['update_max_batch_size'])
+
+    def test_retry_over_a_roll_still_running_rolls_one_by_one(self):
+        self.worker.image_id = 'fcos-new'
+        self.cluster.cluster_template.image_id = 'fcos-new'
+
+        params = self._upgrade(self.worker, stack_image='fcos-new',
+                               stack_status='UPDATE_IN_PROGRESS',
+                               member_images=('fcos-new', 'fcos-old'))
+
+        self.assertEqual(1, params['update_max_batch_size'])
+
+    def test_retry_that_cannot_read_its_members_in_time_rolls_one_by_one(
+            self):
+        # The API waits for the answer of an upgrade.
+        self.worker.image_id = 'fcos-new'
+        self.cluster.cluster_template.image_id = 'fcos-new'
+
+        with mock.patch.object(self.driver, '_member_images',
+                               side_effect=eventlet.Timeout(1)):
+            params = self._upgrade(self.worker, stack_image='fcos-new',
+                                   stack_status='UPDATE_FAILED',
+                                   member_images=('fcos-new', 'fcos-new'))
+
+        self.assertEqual(1, params['update_max_batch_size'])
+
+    def test_upgrade_says_once_heat_took_it(self):
+        self.assertFalse(self.driver.stack_update_accepted)
+
+        self.assertRaises(heatexc.HTTPInternalServerError, self._upgrade,
+                          self.worker,
+                          update_error=heatexc.HTTPInternalServerError())
+        self.assertFalse(self.driver.stack_update_accepted)
+
+        self._upgrade(self.worker)
+        self.assertTrue(self.driver.stack_update_accepted)
+
+    def test_retry_of_a_failure_it_cannot_read_rolls_one_by_one(self):
+        self.worker.image_id = 'fcos-new'
+        self.cluster.cluster_template.image_id = 'fcos-new'
+
+        params = self._upgrade(self.worker, stack_image='fcos-new',
+                               stack_status='UPDATE_FAILED',
+                               member_images=None)
+
+        self.assertEqual(1, params['update_max_batch_size'])
+
+    def test_pool_without_a_recorded_template_follows_the_image_it_runs(self):
+        # The cluster moved to the new template before its extra pool did.
+        self.cluster.cluster_template.image_id = 'fcos-new'
+
+        params = self._upgrade(self.pool)
+
+        self.assertEqual('fcos-new', params['minion_image'])
+        self.assertEqual('fcos-new', self.pool.image_id)
+
+    def test_another_reference_to_the_image_a_pool_runs_moves_nothing(self):
+        self.worker.image_id = 'image-uuid'
+        self.image_ids = {'fcos-new': 'image-uuid'}
+
+        params = self._upgrade(self.worker, stack_image='image-uuid')
+
+        self.assertEqual('image-uuid', params['minion_image'])
+        self.assertEqual(3, params['update_max_batch_size'])
+        self.assertEqual('image-uuid', self.worker.image_id)
+
+    def test_template_naming_its_old_image_another_way_moves_nothing(self):
+        self.worker.image_id = 'fcos-chosen'
+        self.image_ids = {'fcos-new': 'fcos-old'}
+
+        params = self._upgrade(self.worker, stack_image='fcos-chosen')
+
+        self.assertEqual('fcos-chosen', params['minion_image'])
+        self.assertEqual('fcos-chosen', self.worker.image_id)
+
+    def test_image_is_recorded_only_once_heat_took_the_update(self):
+        self.assertRaises(heatexc.HTTPBadRequest, self._upgrade, self.worker,
+                          update_error=heatexc.HTTPBadRequest())
+
+        self.assertEqual('fcos-old', self.worker.image_id)
+
+    def test_cluster_on_cilium_stays_on_it(self):
+        self.cluster.cluster_template.network_driver = 'cilium'
+        self.template.network_driver = 'flannel'
+
+        self._upgrade(self.worker)
+
+        self.assertEqual('cilium', self.cluster.labels['network_driver'])
+        self.assertEqual('cilium', self.worker.labels['network_driver'])
+        self.assertEqual('cilium', self.master.labels['network_driver'])
+
+    def test_extra_pool_upgrade_leaves_the_network_driver_alone(self):
+        self.cluster.cluster_template.network_driver = 'cilium'
+        self.template.network_driver = 'flannel'
+
+        self._upgrade(self.pool)
+
+        self.assertNotIn('network_driver', self.pool.labels)
+        self.assertEqual({}, self.cluster.labels)
+
+    def test_template_without_image_changes_nothing(self):
+        self.template.image_id = None
+
+        params = self._upgrade(self.worker)
+
+        self.assertEqual('fcos-old', params['minion_image'])
+        self.assertEqual(3, params['update_max_batch_size'])
+        self.assertEqual('fcos-old', self.worker.image_id)
+
+    def test_master_only_nodegroup_stack_is_not_reimaged(self):
+        pool = mock.MagicMock(role='master', is_default=False)
+
+        self.assertIsNone(self.driver._worker_image_nodegroup(
+            self.cluster, pool))
+
+
+class TestUpgradeWorkerImageUbuntu(TestUpgradeWorkerImage):
+    driver_module = k8s_ubuntu_dr
+
+
+class TestRebuildSafety(base.TestCase):
+    """What stands between a worker pool and an in-place rebuild."""
+
+    MARKER = k8s_coreos_dr.Driver.boot_config_marker
+
+    def setUp(self):
+        super(TestRebuildSafety, self).setUp()
+        self.driver = k8s_coreos_dr.Driver()
+        self.nodegroup = mock.MagicMock(
+            role='worker', is_default=True, labels={}, stack_id='stack',
+            image_id='fcos-new', node_count=2, project_id='project')
+        self.nodegroup.name = 'default-worker'
+        self.osc = mock.MagicMock()
+        # Projects of the servers Nova holds outside the cluster's.
+        self.tenants = {}
+        # Images Glance knows by name, with their disk bus.
+        self.images = {'fcos-old': None, 'fcos-new': None}
+        self.osc.glance.return_value.images.list.side_effect = (
+            lambda filters: [{'hw_disk_bus': self.images[name]}
+                             for name in [filters['name']]
+                             if name in self.images])
+        heat = self.osc.heat.return_value
+        heat.resources.get.return_value = mock.MagicMock(
+            physical_resource_id='group-stack')
+        heat.resources.list.return_value = [
+            self._resource('kube-minion', 'server-0'),
+            self._resource('kube-minion', 'server-1'),
+            self._resource('node_config', 'config-0',
+                           'OS::Heat::SoftwareConfig'),
+        ]
+        patcher = mock.patch.object(heat_driver.clients, 'OpenStackClients')
+        self.nova = patcher.start().return_value.nova.return_value
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(heat_driver.mag_ctx,
+                                    'make_admin_context')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _resource(name, physical_id, resource_type='OS::Nova::Server'):
+        return mock.MagicMock(resource_name=name, resource_type=resource_type,
+                              physical_resource_id=physical_id)
+
+    def _servers(self, **user_data):
+        def get(server_id):
+            server = mock.MagicMock(spec=['name', 'tenant_id'])
+            server.name = server_id
+            server.tenant_id = self.tenants.get(server_id, 'project')
+            data = user_data.get(server_id.replace('-', '_'))
+            if data is not None:
+                setattr(server, 'OS-EXT-SRV-ATTR:user_data',
+                        base64.b64encode(data.encode()).decode())
+            return server
+        self.nova.servers.get.side_effect = get
+
+    def _stale(self):
+        return self.driver._stale_boot_config_servers(
+            mock.sentinel.ctx, self.osc, self.nodegroup)
+
+    def test_servers_with_the_current_boot_config_rebuild(self):
+        self._servers(server_0='unit ' + self.MARKER,
+                      server_1='unit ' + self.MARKER)
+
+        self.assertEqual([], self._stale())
+        self.assertEqual(
+            heat_driver.USER_DATA_MICROVERSION,
+            self.nova.api_version.get_string())
+
+    def test_server_with_an_older_boot_config_is_reported(self):
+        self._servers(server_0='unit ' + self.MARKER,
+                      server_1='unit /etc/pki/tls/certs/ca-bundle.crt')
+
+        self.assertEqual(['server-1'], self._stale())
+
+    def test_server_whose_user_data_is_hidden_is_reported(self):
+        self._servers(server_0='unit ' + self.MARKER)
+
+        self.assertEqual(['server-1'], self._stale())
+
+    def test_server_gone_from_nova_is_skipped(self):
+        self._servers(server_0='unit ' + self.MARKER,
+                      server_1='unit ' + self.MARKER)
+        found = self.nova.servers.get.side_effect
+
+        def get(server_id):
+            if server_id == 'server-1':
+                raise heat_driver.nova_exc.NotFound(404)
+            return found(server_id)
+        self.nova.servers.get.side_effect = get
+
+        self.assertEqual([], self._stale())
+
+    def test_pool_nova_shows_no_server_of_is_not_passed(self):
+        self.nova.servers.get.side_effect = heat_driver.nova_exc.NotFound(404)
+
+        self.assertRaises(exception.MagnumException, self._stale)
+        self.assertIn('image check failed', self._blocker())
+
+    def test_check_can_be_switched_off(self):
+        CONF.set_override('verify_boot_config_before_rebuild', False,
+                          group='cluster_heat')
+        self._servers()
+
+        self.assertEqual([], self._stale())
+        self.nova.servers.get.assert_not_called()
+
+    def test_driver_without_a_marker_rebuilds_any_server(self):
+        self.driver = k8s_ubuntu_dr.Driver()
+        self._servers()
+
+        self.assertEqual([], self._stale())
+        self.nova.servers.get.assert_not_called()
+
+    def _stored_template(self, input_values):
+        heat = self.osc.heat.return_value
+        heat.stacks.template.return_value = {'resources': {'kube_minions': {
+            'properties': {'resource_def': {'type': 'file:///minion.yaml'}}}}}
+        heat.stacks.files.return_value = {'file:///minion.yaml': json.dumps({
+            'resources': {'node_config_deployment': {
+                'properties': {'input_values': input_values}}}})}
+
+    def test_stored_template_that_waits_on_the_image(self):
+        self._stored_template({'server_image': {'get_param': 'server_image'}})
+
+        self.assertTrue(
+            self.driver._minion_template_holds_on_image(self.osc, 'stack'))
+
+    def test_stored_template_from_before_rolling_image_changes(self):
+        self._stored_template({'timestamp_upgrade': 'x'})
+
+        self.assertFalse(
+            self.driver._minion_template_holds_on_image(self.osc, 'stack'))
+
+    def test_stored_template_without_a_worker_group(self):
+        self.osc.heat.return_value.stacks.template.return_value = {
+            'resources': {}}
+
+        self.assertFalse(
+            self.driver._minion_template_holds_on_image(self.osc, 'stack'))
+
+    def _blocker(self):
+        self._stored_template({'server_image': 'x'})
+        return self.driver._reimage_blocker(
+            mock.sentinel.ctx, self.osc, self.nodegroup, 'fcos-old')
+
+    def test_blocker_names_the_servers_to_replace(self):
+        self._servers(server_0='unit ' + self.MARKER)
+
+        blocker = self._blocker()
+
+        self.assertIn('server-1', blocker)
+        self.assertNotIn('server-0', blocker)
+
+    def test_nothing_blocks_a_pool_that_can_boot_the_image(self):
+        self._servers(server_0='unit ' + self.MARKER,
+                      server_1='unit ' + self.MARKER)
+
+        self.assertIsNone(self._blocker())
+
+    def test_blocker_refuses_an_image_of_another_disk_bus(self):
+        self.images['fcos-new'] = 'scsi'
+
+        blocker = self._blocker()
+
+        self.assertIn('scsi', blocker)
+        self.assertIn('virtio', blocker)
+        self.nova.servers.get.assert_not_called()
+
+    def test_blocker_counts_an_image_deleted_since_as_virtio(self):
+        del self.images['fcos-old']
+        self._servers(server_0='unit ' + self.MARKER,
+                      server_1='unit ' + self.MARKER)
+
+        self.assertIsNone(self._blocker())
+
+        self.images['fcos-new'] = 'scsi'
+        self.assertIn('scsi', self._blocker())
+
+    def test_blocker_reports_an_image_it_cannot_read(self):
+        del self.images['fcos-new']
+
+        self.assertIn('image check failed', self._blocker())
+
+    def test_blocker_reports_a_check_it_cannot_run(self):
+        # A client library words its error for the operator: it names the
+        # endpoint it could not reach.
+        self.nova.servers.get.side_effect = RuntimeError(
+            'no route to http://10.0.0.5:8774')
+        self.assertEqual('the image check failed: RuntimeError',
+                         self._blocker())
+
+        self._stored_template({'server_image': 'x'})
+        self.osc.heat.return_value.stacks.template.side_effect = (
+            heatexc.HTTPInternalServerError())
+        self.assertIn('image check failed', self.driver._reimage_blocker(
+            mock.sentinel.ctx, self.osc, self.nodegroup, 'fcos-old'))
+
+    def test_blocker_reports_a_check_that_does_not_end(self):
+        self.nova.servers.get.side_effect = lambda server_id: eventlet.sleep(5)
+
+        with mock.patch.object(heat_driver, 'IMAGE_CHECK_TIMEOUT', 0.05):
+            self.assertEqual('the image check failed: Timeout',
+                             self._blocker())
+
+    def test_server_of_another_project_is_not_told_from_a_missing_one(self):
+        self._servers(server_0='unit ' + self.MARKER)
+        self.tenants = {'server-1': 'another-project'}
+
+        self.assertEqual([], self._stale())
+
+        self.tenants['server-0'] = 'another-project'
+        blocker = self._blocker()
+        self.assertIn('Nova returned none of the 2 servers', blocker)
+        self.assertNotIn('server-0', blocker)
+
+    def test_only_servers_are_read(self):
+        self._servers(server_0='unit ' + self.MARKER,
+                      server_1='unit ' + self.MARKER)
+        self.osc.heat.return_value.resources.list.return_value.append(
+            self._resource('kube-minion', 'not-a-server', 'OS::Heat::None'))
+
+        self.assertEqual([], self._stale())
+        self.assertNotIn(mock.call('not-a-server'),
+                         self.nova.servers.get.call_args_list)
+
+    def test_stack_listing_more_servers_than_the_pool_has_is_not_read(self):
+        self.osc.heat.return_value.resources.list.return_value = [
+            self._resource('kube-minion', 'server-%d' % index)
+            for index in range(
+                self.nodegroup.node_count +
+                heat_driver.STRAY_SERVER_ALLOWANCE + 1)]
+
+        self.assertIn('the stack lists 13 servers for the 2 nodes',
+                      self._blocker())
+        self.nova.servers.get.assert_not_called()
+
+    def test_blocker_does_not_guess_between_images_of_one_name(self):
+        self._servers(server_0='unit ' + self.MARKER,
+                      server_1='unit ' + self.MARKER)
+        self.osc.glance.return_value.images.list.side_effect = (
+            lambda filters: [{'hw_disk_bus': 'scsi'}, {}])
+
+        self.assertIn('2 images are named', self._blocker())
+
+    def test_hidden_image_is_found_by_its_name(self):
+        self.osc.glance.return_value.images.list.side_effect = (
+            lambda filters: [{'hw_disk_bus': 'scsi'}]
+            if filters.get('os_hidden') else [])
+
+        self.assertEqual('scsi',
+                         self.driver._pool_disk_bus(self.osc, 'fcos-old'))
+
+    def test_blocker_names_what_to_upgrade(self):
+        def blocker():
+            self._stored_template({'timestamp_upgrade': 'x'})
+            return self.driver._reimage_blocker(
+                mock.sentinel.ctx, self.osc, self.nodegroup, 'fcos-old')
+
+        self.assertIn('upgrade the cluster once', blocker())
+
+        self.nodegroup.is_default = False
+        self.assertIn('upgrade the nodegroup once', blocker())
+
+
+class TestNodegroupImageChange(base.TestCase):
+    """PATCH nodegroup /image_id reaches the stack as minion_image."""
+
+    def setUp(self):
+        super(TestNodegroupImageChange, self).setUp()
+        self.driver = k8s_coreos_dr.Driver()
+        self.cluster = mock.MagicMock(uuid='cluster-uuid')
+        self.nodegroup = mock.MagicMock(
+            role='worker', labels={}, flavor_id='m1.small',
+            image_id='fcos-new', stack_id='stack')
+        self.nodegroup.name = 'pool'
+        self.osc = mock.MagicMock()
+        self.stack_params = {
+            'node_labels': '', 'node_taints': '', 'minion_flavor': 'm1.small',
+            'minion_image': 'fcos-old', 'update_max_batch_size': '3'}
+        self.osc.heat.return_value.stacks.get.return_value = mock.MagicMock(
+            parameters=self.stack_params)
+        # Names that are one Glance image.
+        self.image_ids = {}
+        self.osc.glance.return_value.images.list.side_effect = (
+            lambda filters: [{'id': self.image_ids.get(filters['name'],
+                                                       filters['name'])}])
+        self.blocker = None
+        for patcher in (
+            mock.patch.object(self.driver, '_get_cluster_osc',
+                              return_value=self.osc),
+            mock.patch.object(self.driver, '_reimage_blocker',
+                              side_effect=lambda *args: self.blocker),
+            mock.patch.object(self.driver, '_preserve_member_params'),
+            mock.patch.object(self.driver,
+                              '_prepare_stack_for_params_update'),
+            mock.patch.object(self.driver, '_get_update_timeout',
+                              return_value=60),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _pushed(self, **kwargs):
+        self.driver.update_nodegroup(mock.sentinel.ctx, self.cluster,
+                                     self.nodegroup, **kwargs)
+        update = self.osc.heat.return_value.stacks.update
+        if not update.called:
+            return None
+        return update.call_args[1]['parameters']
+
+    def test_new_image_is_pushed_one_node_at_a_time(self):
+        params = self._pushed()
+
+        self.assertEqual('fcos-new', params['minion_image'])
+        self.assertEqual('1', params['update_max_batch_size'])
+        self.assertNotIn('timestamp_upgrade', params)
+
+    def test_unchanged_image_updates_nothing(self):
+        self.nodegroup.image_id = 'fcos-old'
+
+        self.assertIsNone(self._pushed())
+
+    def test_another_reference_to_the_running_image_updates_nothing(self):
+        self.image_ids = {'fcos-new': 'fcos-old'}
+
+        self.assertIsNone(self._pushed())
+
+    def _recorded(self):
+        """A nodegroup asked for another image, and what each save wrote."""
+        self.nodegroup = objects.NodeGroup(
+            uuid=uuidutils.generate_uuid(), name='pool', role='worker',
+            labels={},
+            flavor_id='m1.small', image_id='fcos-old', stack_id='stack',
+            is_default=False)
+        self.nodegroup.obj_reset_changes()
+        self.nodegroup.image_id = 'fcos-new'
+        saved = []
+
+        def save(nodegroup):
+            saved.append(nodegroup.obj_get_changes())
+            nodegroup.obj_reset_changes()
+        patcher = mock.patch.object(objects.NodeGroup, 'save', autospec=True,
+                                    side_effect=save)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return saved
+
+    def test_image_is_recorded_once_heat_took_it(self):
+        saved = self._recorded()
+
+        self._pushed()
+
+        self.assertEqual([{}, {'image_id': 'fcos-new'}], saved)
+
+    def test_refused_change_never_records_the_image(self):
+        saved = self._recorded()
+        self.blocker = 'replace those nodes first'
+
+        self.assertRaises(exception.InvalidParameterValue, self._pushed)
+
+        self.assertEqual([{}], saved)
+        self.assertNotIn('image_id', self.nodegroup.obj_what_changed())
+        self.osc.heat.return_value.stacks.update.assert_not_called()
+
+    def test_image_heat_did_not_take_is_never_recorded(self):
+        saved = self._recorded()
+        self.osc.heat.return_value.stacks.update.side_effect = (
+            heatexc.HTTPInternalServerError())
+
+        self.assertRaises(heatexc.HTTPInternalServerError, self._pushed)
+
+        self.assertEqual([{}], saved)
+        self.assertNotIn('image_id', self.nodegroup.obj_what_changed())
+
+    def test_blocker_is_asked_only_for_another_image(self):
+        blocker = self.driver.nodegroup_image_blocker
+        self.blocker = 'replace those nodes first'
+
+        self.assertEqual(self.blocker, blocker(
+            mock.sentinel.ctx, self.cluster, self.nodegroup))
+
+        self.image_ids = {'fcos-new': 'fcos-old'}
+        self.assertIsNone(blocker(
+            mock.sentinel.ctx, self.cluster, self.nodegroup))
+
+        self.nodegroup.stack_id = None
+        self.assertIsNone(blocker(
+            mock.sentinel.ctx, self.cluster, self.nodegroup))
+
+    def test_blocker_reports_a_cluster_it_cannot_reach(self):
+        self.driver._get_cluster_osc.side_effect = exception.TrustDeleteFailed(
+            trust_id='gone')
+
+        blocker = self.driver.nodegroup_image_blocker(
+            mock.sentinel.ctx, self.cluster, self.nodegroup)
+
+        self.assertIn('image check failed', blocker)
+
+    def _failed_roll(self, status='UPDATE_FAILED'):
+        """The stack took the image, then stopped part way through."""
+        self.stack_params['minion_image'] = 'fcos-new'
+        self.osc.heat.return_value.stacks.get.return_value.stack_status = (
+            status)
+
+    def test_failed_roll_is_taken_up_again_only_when_asked(self):
+        self._failed_roll()
+
+        self.assertIsNone(self._pushed())
+
+        params = self._pushed(resume_image=True)
+        self.assertEqual('1', params['update_max_batch_size'])
+        self.assertEqual('fcos-new', self.nodegroup.image_id)
+
+    def test_roll_that_did_not_fail_is_not_taken_up(self):
+        for status in ('UPDATE_COMPLETE', 'UPDATE_IN_PROGRESS'):
+            self._failed_roll(status)
+
+            self.assertIsNone(self._pushed(resume_image=True))
+
+    def test_failed_roll_is_checked_again_before_it_resumes(self):
+        self._failed_roll()
+        self.blocker = 'replace those nodes first'
+
+        self.assertRaises(exception.InvalidParameterValue, self._pushed,
+                          resume_image=True)
+        self.osc.heat.return_value.stacks.update.assert_not_called()
+
+    def _members(self, *images):
+        """The image each member of the stack was last rendered with."""
+        heat = self.osc.heat.return_value
+        stack = heat.stacks.get.return_value
+        members = {'member-%d' % index: mock.MagicMock(
+            parameters={'server_image': image} if image else {})
+            for index, image in enumerate(images)}
+        heat.stacks.get.side_effect = (
+            lambda stack_id, **kwargs: members.get(stack_id, stack))
+        heat.resources.list.return_value = [
+            mock.MagicMock(physical_resource_id=member) for member in members]
+
+    def test_other_change_does_not_carry_a_stopped_roll_on(self):
+        # Any update makes Heat rebuild the next member, unchecked. A roll
+        # that is still running is not a failure of the pool.
+        for status, refusal in (
+                ('UPDATE_FAILED', exception.InvalidParameterValue),
+                ('UPDATE_IN_PROGRESS', exception.OperationInProgress)):
+            self._failed_roll(status)
+            self._members('fcos-new', 'fcos-old')
+            self.nodegroup.flavor_id = 'm1.large'
+
+            error = self.assertRaises(refusal, self._pushed)
+
+            self.assertIn('part way through an image change', str(error))
+            self.osc.heat.return_value.stacks.update.assert_not_called()
+
+    def test_roll_from_an_image_glance_lost_is_not_carried_on(self):
+        self._failed_roll()
+        self._members('fcos-new', 'fcos-old')
+        self.nodegroup.flavor_id = 'm1.large'
+        self.osc.glance.return_value.images.list.side_effect = (
+            lambda filters: [] if filters['name'] == 'fcos-old'
+            else [{'id': filters['name']}])
+
+        self.assertRaises(exception.InvalidParameterValue, self._pushed)
+        self.osc.heat.return_value.stacks.update.assert_not_called()
+
+    def test_refused_change_records_nothing_the_stack_did_not_take(self):
+        saved = self._recorded()
+        self.nodegroup.obj_reset_changes()
+        self._failed_roll()
+        self._members('fcos-new', 'fcos-old')
+        self.nodegroup.flavor_id = 'm1.large'
+        self.nodegroup.labels = {'node_labels': 'tier=db'}
+        self.nodegroup.max_node_count = 5
+
+        self.assertRaises(exception.InvalidParameterValue, self._pushed)
+
+        self.assertEqual([{'max_node_count': 5}], saved)
+        self.assertEqual(set(), self.nodegroup.obj_what_changed())
+
+    def test_flavor_is_recorded_once_heat_took_it(self):
+        saved = self._recorded()
+        self.nodegroup.obj_reset_changes()
+        self.stack_params['minion_image'] = 'fcos-new'
+        self.nodegroup.flavor_id = 'm1.large'
+
+        self._pushed()
+
+        self.assertEqual([{}, {'flavor_id': 'm1.large'}], saved)
+
+    def test_image_is_not_pushed_onto_a_running_update(self):
+        # Heat would cancel the running update for the new one.
+        self.osc.heat.return_value.stacks.get.return_value.stack_status = (
+            'UPDATE_IN_PROGRESS')
+
+        self.assertRaises(exception.OperationInProgress, self._pushed)
+        self.osc.heat.return_value.stacks.update.assert_not_called()
+
+    def test_node_count_update_does_not_carry_a_stopped_roll_on(self):
+        self._failed_roll()
+        self._members('fcos-new', 'fcos-old')
+        self.cluster.default_ng_worker = self.nodegroup
+
+        with mock.patch.object(self.driver, 'get_template_definition'):
+            self.assertRaises(
+                exception.InvalidParameterValue, self.driver._update_stack,
+                mock.sentinel.ctx, self.cluster)
+
+        self.osc.heat.return_value.stacks.update.assert_not_called()
+
+    def test_stopped_roll_is_still_resumed_or_taken_back(self):
+        self._failed_roll()
+        self._members('fcos-new', 'fcos-old')
+
+        self.assertIsNotNone(self._pushed(resume_image=True))
+
+        self.nodegroup.image_id = 'fcos-old'
+        self.assertEqual('fcos-old', self._pushed()['minion_image'])
+
+    def test_failed_stack_that_is_on_one_image_takes_other_changes(self):
+        self._failed_roll()
+        self.nodegroup.flavor_id = 'm1.large'
+        # A member from before the parameter names no image; another names
+        # the stack's by its ID.
+        self.image_ids = {'fcos-new': 'image-id', 'fcos-by-id': 'image-id'}
+        self._members('fcos-new', None, 'fcos-by-id')
+
+        self.assertEqual('m1.large', self._pushed()['minion_flavor'])
+
+    def test_stack_that_cannot_be_read_takes_other_changes(self):
+        # A resize is also how a failed update is recovered.
+        self._failed_roll()
+        self.nodegroup.flavor_id = 'm1.large'
+        self.osc.heat.return_value.resources.list.side_effect = (
+            heatexc.HTTPInternalServerError())
+
+        self.assertEqual('m1.large', self._pushed()['minion_flavor'])
+
+    def test_finished_stack_is_not_read_member_by_member(self):
+        self.nodegroup.image_id = 'fcos-old'
+        self.nodegroup.flavor_id = 'm1.large'
+        self.osc.heat.return_value.stacks.get.return_value.stack_status = (
+            'UPDATE_COMPLETE')
+
+        self.assertEqual('m1.large', self._pushed()['minion_flavor'])
+        self.osc.heat.return_value.resources.list.assert_not_called()
+
+    def test_resize_does_not_carry_a_stopped_roll_on(self):
+        self._failed_roll()
+        self._members('fcos-new', 'fcos-old')
+
+        self.assertRaises(
+            exception.InvalidParameterValue, self.driver._resize_stack,
+            mock.sentinel.ctx, self.cluster, None, 3, None,
+            nodegroup=self.nodegroup)
+
+        self.osc.heat.return_value.stacks.update.assert_not_called()
+
+    def test_master_nodegroup_image_is_never_pushed(self):
+        self.nodegroup.role = 'master'
+        self.stack_params['master_flavor'] = 'm1.small'
+
+        self.assertIsNone(self._pushed())
+        self._failed_roll()
+        self.assertIsNone(self._pushed(resume_image=True))
+
+    def test_stack_without_the_parameter_is_left_alone(self):
+        del self.stack_params['minion_image']
+
+        self.assertIsNone(self._pushed())
+
+
+class TestSwitchFloatingIps(base.TestCase):
+    """PATCH cluster /floating_ip_enabled reaches the stacks as environment."""
+
+    PRIVATE_API = '10.0.0.5'
+
+    def setUp(self):
+        super(TestSwitchFloatingIps, self).setUp()
+        self.driver = k8s_coreos_dr.Driver()
+        self.cluster = mock.MagicMock(
+            uuid='cluster-uuid', stack_id='cluster-stack', labels={},
+            floating_ip_enabled=False, master_lb_enabled=True,
+            nodegroups=[
+                mock.MagicMock(is_default=True, stack_id='cluster-stack'),
+                mock.MagicMock(is_default=False, stack_id='pool-stack')])
+        self.stacks = {
+            'cluster-stack': self._stack('cluster-stack'),
+            'pool-stack': self._stack(
+                'pool-stack', existing_master_private_ip=self.PRIVATE_API),
+        }
+        self.resources = {
+            'api_address_lb_switch': {'private_ip': self.PRIVATE_API},
+            'network': {'fixed_network': 'net', 'fixed_subnet': 'subnet'},
+            'secgroup_kube_minion': {'id': 'secgroup'},
+        }
+        self.osc = mock.MagicMock()
+        self.heat = self.osc.heat.return_value
+        self.heat.stacks.get.side_effect = lambda stack_id: self.stacks[
+            stack_id]
+        self.heat.resources.get.side_effect = self._resource
+        for patcher in (
+            mock.patch.object(self.driver, '_get_cluster_osc',
+                              return_value=self.osc),
+            mock.patch.object(self.driver, '_preserve_member_params'),
+            mock.patch.object(self.driver,
+                              '_prepare_stack_for_params_update'),
+            mock.patch.object(self.driver, '_get_update_timeout',
+                              return_value=60),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _stack(stack_id, **params):
+        return mock.MagicMock(
+            id=stack_id, stack_status='UPDATE_COMPLETE',
+            parameters=dict(params, reconciler_version='v1'))
+
+    def _resource(self, stack_id, name):
+        if name not in self.resources:
+            raise heatexc.HTTPNotFound()
+        return mock.MagicMock(attributes=self.resources[name])
+
+    def _switched(self):
+        """Whether the switch went through, and what each stack was sent."""
+        done = self.driver.switch_floating_ips(mock.sentinel.ctx,
+                                               self.cluster)
+        return done, {call[0][0]: call[1]
+                      for call in self.heat.stacks.update.call_args_list}
+
+    @staticmethod
+    def _environments(update):
+        return [path.rsplit('/', 1)[-1]
+                for path in update['environment_files']]
+
+    def test_every_stack_loses_them_on_the_template_it_runs(self):
+        done, updates = self._switched()
+
+        self.assertTrue(done)
+        for update in updates.values():
+            self.assertNotIn('template', update)
+            self.assertTrue(update['existing'])
+            self.assertEqual(
+                ['disable_floating_ip.yaml', 'disable_lb_floating_ip.yaml'],
+                self._environments(update))
+            self.assertTrue(any(
+                path.endswith('floating_ip_address_switcher_private.yaml')
+                for path in update['files']))
+            self.assertEqual({}, update['parameters'])
+        self.assertEqual(
+            ['pool-stack', 'cluster-stack'],
+            [call[0][0] for call in self.heat.stacks.update.call_args_list])
+
+    def test_every_stack_gets_them_back(self):
+        self.cluster.floating_ip_enabled = True
+        self.stacks['pool-stack'].parameters[
+            'existing_master_private_ip'] = '203.0.113.7'
+
+        done, updates = self._switched()
+
+        self.assertTrue(done)
+        for update in updates.values():
+            self.assertEqual(
+                ['enable_floating_ip.yaml', 'enable_lb_floating_ip.yaml'],
+                self._environments(update))
+        self.assertEqual({}, updates['pool-stack']['parameters'])
+
+    def test_api_keeps_the_floating_ip_its_label_asks_for(self):
+        self.cluster.labels = {'master_lb_floating_ip_enabled': 'true'}
+
+        _, updates = self._switched()
+
+        self.assertEqual(
+            ['disable_floating_ip.yaml', 'enable_lb_floating_ip.yaml'],
+            self._environments(updates['cluster-stack']))
+
+    def test_nodepool_on_the_public_api_address_moves_off_it_first(self):
+        # Its nodes would lose the API with the floating IP.
+        self.stacks['pool-stack'].parameters[
+            'existing_master_private_ip'] = '203.0.113.7'
+
+        done, updates = self._switched()
+
+        self.assertFalse(done)
+        self.assertEqual(['pool-stack'], list(updates))
+        self.assertEqual({'existing_master_private_ip': self.PRIVATE_API},
+                         updates['pool-stack']['parameters'])
+        self.assertNotIn('environment_files', updates['pool-stack'])
+
+    def test_running_update_is_not_cancelled(self):
+        self.stacks['pool-stack'].stack_status = 'UPDATE_IN_PROGRESS'
+
+        self.assertRaises(exception.OperationInProgress, self._switched)
+        self.heat.stacks.update.assert_not_called()
+
+    def test_stack_from_before_the_reconciler_is_left_alone(self):
+        del self.stacks['pool-stack'].parameters['reconciler_version']
+
+        self.assertRaises(exception.InvalidParameterValue, self._switched)
+        self.heat.stacks.update.assert_not_called()
+
+    def test_stopped_image_roll_is_not_carried_on(self):
+        with mock.patch.object(
+                self.driver, '_refuse_unfinished_image_roll',
+                side_effect=exception.InvalidParameterValue('stopped')):
+            self.assertRaises(exception.InvalidParameterValue,
+                              self._switched)
+
+        self.heat.stacks.update.assert_not_called()
+
+    def test_api_without_a_known_private_address_keeps_its_floating_ip(self):
+        self.resources['api_address_lb_switch'] = {}
+
+        self.assertRaises(exception.InvalidParameterValue, self._switched)
+        self.heat.stacks.update.assert_not_called()
+
+    def test_new_nodepool_reaches_the_api_privately(self):
+        params = self.driver.get_nodegroup_extra_params(self.cluster,
+                                                        self.osc)
+
+        self.assertEqual(
+            {'existing_master_private_ip': self.PRIVATE_API,
+             'existing_security_group': 'secgroup',
+             'fixed_network': 'net', 'fixed_subnet': 'subnet'}, params)
+
+    def test_new_nodepool_falls_back_to_the_address_of_the_cluster(self):
+        self.stacks['cluster-stack'].outputs = [
+            {'output_key': 'api_address', 'output_value': '203.0.113.7'}]
+
+        self.resources['api_address_lb_switch'] = {}
+        told_nothing = self.driver.get_nodegroup_extra_params(self.cluster,
+                                                              self.osc)
+        del self.resources['api_address_lb_switch']
+        not_in_the_stack = self.driver.get_nodegroup_extra_params(
+            self.cluster, self.osc)
+
+        for params in (told_nothing, not_in_the_stack):
+            self.assertEqual('203.0.113.7',
+                             params['existing_master_private_ip'])
+
+
+class TestNetworkDriverParams(base.TestCase):
+
+    def test_label_overrides_the_template(self):
+        template = mock.MagicMock(network_driver='flannel')
+
+        self.assertEqual('flannel', k8s_tdef.network_driver({}, template))
+        self.assertEqual('flannel', k8s_tdef.network_driver(None, template))
+        self.assertEqual('flannel', k8s_tdef.network_driver(
+            {'network_driver': ''}, template))
+        self.assertEqual('cilium', k8s_tdef.network_driver(
+            {'network_driver': 'cilium'}, template))
+        # A value the label never selected a driver with is not one now.
+        self.assertEqual('flannel', k8s_tdef.network_driver(
+            {'network_driver': 'calico'}, template))
+
+    def test_cilium_keeps_the_flannel_pod_range(self):
+        labels = {'flannel_network_cidr': '10.200.0.0/16',
+                  'calico_ipv4pool': '10.50.0.0/16'}
+
+        self.assertEqual('10.200.0.0/16',
+                         k8s_tdef.pods_network_cidr(labels, 'flannel'))
+        self.assertEqual('10.200.0.0/16',
+                         k8s_tdef.pods_network_cidr(labels, 'cilium'))
+        self.assertEqual('10.100.0.0/16',
+                         k8s_tdef.pods_network_cidr({}, 'cilium'))
+        self.assertEqual('10.50.0.0/16',
+                         k8s_tdef.pods_network_cidr(labels, 'calico'))
+        self.assertIsNone(k8s_tdef.pods_network_cidr(labels, 'docker'))
+
+    def test_kube_minor(self):
+        self.assertEqual(30, k8s_tdef.kube_minor('v1.30.10'))
+        self.assertEqual(9, k8s_tdef.kube_minor('1.9.3'))
+        self.assertIsNone(k8s_tdef.kube_minor('latest'))
+        self.assertIsNone(k8s_tdef.kube_minor(None))
+
+    def test_network_driver_survives_a_parent_stack_update(self):
+        # A member-owned param is carried into every parent-driven update
+        # and pushed to the workers by a label reconfigure.
+        for module in (k8s_coreos_dr, k8s_ubuntu_dr):
+            self.assertIn('network_driver',
+                          module.Driver()._member_owned_params())
+        self.assertIn('network_driver', heat_driver.CLUSTER_WIDE_NODE_PARAMS)
+
+
+class TestKeepCilium(base.TestCase):
+    """An upgrade never takes a cluster off Cilium."""
+
+    @staticmethod
+    def _label(cluster_labels, cluster_driver, template_driver):
+        cluster = mock.MagicMock(labels=cluster_labels)
+        cluster.cluster_template.network_driver = cluster_driver
+        labels = dict(cluster_labels)
+        heat_driver.KubernetesDriver._keep_cilium(
+            cluster, mock.MagicMock(network_driver=template_driver), labels)
+        return labels.get('network_driver')
+
+    def test_cluster_created_on_cilium_is_pinned_to_it(self):
+        self.assertEqual('cilium', self._label({}, 'cilium', 'flannel'))
+
+    def test_cluster_moved_to_cilium_keeps_its_label(self):
+        self.assertEqual('cilium', self._label(
+            {'network_driver': 'cilium'}, 'flannel', 'flannel'))
+
+    def test_template_that_agrees_needs_no_label(self):
+        self.assertIsNone(self._label({}, 'cilium', 'cilium'))
+
+    def test_flannel_cluster_follows_its_next_template(self):
+        self.assertIsNone(self._label({}, 'flannel', 'flannel'))
+        self.assertIsNone(self._label({}, 'flannel', 'cilium'))
+
+
+class TestUpgradeLabels(base.TestCase):
+
+    def test_kube_tag_is_the_only_upgrade_label(self):
+        driver = k8s_coreos_dr.Driver()
+        template = mock.MagicMock(labels={'ostree_commit': 'abc',
+                                          'ostree_remote': 'fedora'})
+        template.name = 'os-only'
+
+        self.assertRaises(exception.InvalidClusterTemplateForUpgrade,
+                          driver.get_heat_params, template)
+
+        template.labels = {'kube_tag': 'v1.31.6', 'ostree_commit': 'abc'}
+        self.assertEqual(
+            {'kube_tag': 'v1.31.6', 'kube_version': 'v1.31.6',
+             'master_kube_tag': 'v1.31.6', 'minion_kube_tag': 'v1.31.6'},
+            driver.get_heat_params(template))

@@ -106,6 +106,30 @@ class TestHandler(db_base.DbTestCase):
                          self.nodegroup.status)
 
     @patch('magnum.drivers.common.driver.Driver.get_driver')
+    def test_nodegroup_update_resuming_an_image_roll(self, mock_get_driver):
+        mock_driver = mock_get_driver.return_value
+
+        self.handler.nodegroup_update(self.context, self.cluster,
+                                      self.nodegroup, resume_image=True)
+
+        mock_driver.update_nodegroup.assert_called_once_with(
+            self.context, self.cluster, self.nodegroup, resume_image=True)
+
+    @patch('magnum.drivers.common.driver.Driver.get_driver')
+    def test_nodegroup_image_blocker_changes_nothing(self, mock_get_driver):
+        mock_driver = mock_get_driver.return_value
+        mock_driver.nodegroup_image_blocker.return_value = 'replace nodes'
+        status = self.cluster.status
+
+        self.assertEqual('replace nodes', self.handler.nodegroup_image_blocker(
+            self.context, self.cluster, self.nodegroup))
+
+        mock_driver.nodegroup_image_blocker.assert_called_once_with(
+            self.context, self.cluster, self.nodegroup)
+        self.assertEqual(status, self.cluster.status)
+        self.assertEqual(set(), self.cluster.obj_what_changed())
+
+    @patch('magnum.drivers.common.driver.Driver.get_driver')
     def test_nodegroup_update_failed(self, mock_get_driver):
         mock_driver = mock.MagicMock()
         mock_get_driver.return_value = mock_driver
@@ -121,6 +145,22 @@ class TestHandler(db_base.DbTestCase):
         self.assertEqual(fields.ClusterStatus.UPDATE_FAILED,
                          self.nodegroup.status)
         self.assertEqual("Update failed", self.nodegroup.status_reason)
+
+    @patch('magnum.drivers.common.driver.Driver.get_driver')
+    def test_nodegroup_update_refused_by_a_running_update(self,
+                                                          mock_get_driver):
+        # The poller reads only what is in progress: a record failed here
+        # would never see the running update end.
+        mock_get_driver.return_value.update_nodegroup.side_effect = (
+            exception.OperationInProgress("still updating"))
+        self.assertRaises(exception.OperationInProgress,
+                          self.handler.nodegroup_update,
+                          self.context, self.cluster, self.nodegroup)
+        self.assertEqual(fields.ClusterStatus.UPDATE_IN_PROGRESS,
+                         self.cluster.status)
+        self.assertEqual(fields.ClusterStatus.UPDATE_IN_PROGRESS,
+                         self.nodegroup.status)
+        self.assertEqual("still updating", self.nodegroup.status_reason)
 
     @patch('magnum.drivers.common.driver.Driver.get_driver')
     def test_nodegroup_update_failed_bad_request(self, mock_get_driver):

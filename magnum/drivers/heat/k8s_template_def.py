@@ -54,6 +54,45 @@ CLEARABLE_LABEL_PARAMS = ('kubelet_options', 'kubeapi_options',
                           'kube_scheduler_scoring_strategy',
                           'cinder_csi_default_storage_class')
 
+# Drivers the network_driver cluster label may name. The label overrides the
+# template's driver: it is how a running cluster moves to another CNI.
+LABEL_NETWORK_DRIVERS = ('flannel', 'cilium')
+# Oldest Kubernetes minor a maintained Cilium release supports.
+CILIUM_MIN_KUBE_MINOR = 30
+
+
+def network_driver(labels, cluster_template):
+    """The network driver a cluster runs: its label, else its template's.
+
+    A label the API would refuse was never a choice of driver: the label
+    meant nothing before it selected one, so a value it does not know, and
+    any value over a template on another driver, is ignored.
+    """
+    label = (labels or {}).get('network_driver')
+    if (label in LABEL_NETWORK_DRIVERS and
+            cluster_template.network_driver in LABEL_NETWORK_DRIVERS):
+        return label
+    return cluster_template.network_driver
+
+
+def pods_network_cidr(labels, driver):
+    """Pod range of a network driver, None for one that has no label for it.
+
+    Cilium allocates from the flannel range, so a cluster keeps its pod
+    addressing when it moves from one to the other.
+    """
+    if driver in ('flannel', 'cilium'):
+        return labels.get('flannel_network_cidr', '10.100.0.0/16')
+    if driver == 'calico':
+        return labels.get('calico_ipv4pool', '10.100.0.0/16')
+    return None
+
+
+def kube_minor(tag):
+    match = re.match(r'v?1\.(\d+)', tag or '')
+    return int(match.group(1)) if match else None
+
+
 # kube_file_<name>=<content> labels become /etc/kubernetes/files/<name> on
 # every node (see kube_files_param).
 KUBE_FILE_LABEL_PREFIX = 'kube_file_'
@@ -154,7 +193,7 @@ class K8sTemplateDefinition(template_def.BaseTemplateDefinition):
 
     def label_derived_params(self):
         """Template parameters whose value comes from cluster labels."""
-        return frozenset(self.label_params) | {'kube_files'}
+        return frozenset(self.label_params) | {'kube_files', 'network_driver'}
 
     def __init__(self):
         super(K8sTemplateDefinition, self).__init__()
@@ -323,6 +362,9 @@ class K8sTemplateDefinition(template_def.BaseTemplateDefinition):
                 value = ''
             extra_params[label] = value
         extra_params['kube_files'] = kube_files_param(labels)
+        # Cluster-wide: an extra nodegroup never picks its own.
+        extra_params['network_driver'] = network_driver(cluster.labels,
+                                                        cluster_template)
 
         cluser_ip_range = cluster.labels.get('service_cluster_ip_range')
         if cluser_ip_range:

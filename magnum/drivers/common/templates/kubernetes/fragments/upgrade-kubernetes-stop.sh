@@ -15,8 +15,6 @@ if is_true "${IS_UPGRADE:-false}" || is_true "${IS_RESIZE:-false}"; then
         kubecontrol="/srv/magnum/bin/kubectl --kubeconfig $KUBECONFIG"
     fi
     new_kube_tag="$KUBE_TAG"
-    new_ostree_remote="$OSTREE_REMOTE"
-    new_ostree_commit="$OSTREE_COMMIT"
 
     OLD_KUBE_TAG=$($ssh_cmd kubelet --version | awk '{print $2}')
     echo "${OLD_KUBE_TAG}" > /tmp/old_kube_tag

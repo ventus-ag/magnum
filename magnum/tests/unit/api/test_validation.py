@@ -20,6 +20,7 @@ from six.moves import reload_module
 from magnum.api import validation as v
 from magnum.common import exception
 import magnum.conf
+from magnum.drivers.heat import k8s_template_def
 from magnum import objects
 from magnum.tests import base
 from magnum.tests.unit.objects import utils as obj_utils
@@ -356,6 +357,115 @@ class TestValidation(base.BaseTestCase):
         self._test_enforce_volume_driver_types_update(
             volume_driver_type='cinder',
             op='remove')
+
+    @staticmethod
+    def _template(network_driver='flannel', kube_tag='v1.30.10',
+                  coe='kubernetes'):
+        return mock.MagicMock(coe=coe, network_driver=network_driver,
+                              labels={'kube_tag': kube_tag})
+
+    def _rejects_network_driver(self, *args, **kwargs):
+        self.assertRaises(exception.InvalidParameterValue,
+                          v.validate_cluster_network_driver, *args, **kwargs)
+
+    def test_network_driver_of_a_new_cluster(self):
+        v.validate_cluster_network_driver(self._template(), {})
+        v.validate_cluster_network_driver(self._template('cilium'), {})
+        v.validate_cluster_network_driver(self._template(),
+                                          {'network_driver': 'cilium'})
+        v.validate_cluster_network_driver(self._template('cilium'),
+                                          {'network_driver': 'flannel'})
+        # A blank label falls back to the template.
+        v.validate_cluster_network_driver(self._template(),
+                                          {'network_driver': ''})
+
+    def test_network_driver_label_names_a_known_driver(self):
+        self._rejects_network_driver(self._template(),
+                                     {'network_driver': 'calico'})
+
+    def test_network_driver_label_honours_the_allowed_drivers(self):
+        validator = v.K8sValidator
+        self.addCleanup(setattr, validator, 'allowed_network_drivers',
+                        validator.allowed_network_drivers)
+        validator.allowed_network_drivers = ['flannel']
+
+        self._rejects_network_driver(self._template(),
+                                     {'network_driver': 'cilium'})
+
+    def test_cilium_needs_a_supported_kubernetes(self):
+        self._rejects_network_driver(self._template('cilium', 'v1.29.14'), {})
+        self._rejects_network_driver(self._template(kube_tag='v1.31.6'),
+                                     {'network_driver': 'cilium',
+                                      'kube_tag': 'v1.28.4'})
+        # The cluster's own tag wins over the template's.
+        v.validate_cluster_network_driver(
+            self._template('cilium', 'v1.29.14'), {'kube_tag': 'v1.30.10'})
+        # The nodes refuse a version they cannot read, and nothing leads
+        # back to flannel by then.
+        self._rejects_network_driver(self._template('cilium', 'latest'), {})
+        self._rejects_network_driver(self._template('cilium', None), {})
+        self._rejects_network_driver(self._template(kube_tag=None),
+                                     {'network_driver': 'cilium'}, 'flannel')
+
+    def test_cilium_takes_over_from_the_vxlan_backend_only(self):
+        template = self._template()
+        cilium = {'network_driver': 'cilium'}
+        v.validate_cluster_network_driver(
+            template, dict(cilium, flannel_backend='vxlan'), 'flannel')
+        self._rejects_network_driver(
+            template, dict(cilium, flannel_backend='host-gw'), 'flannel')
+        template.labels['flannel_backend'] = 'udp'
+        self._rejects_network_driver(template, cilium, 'flannel')
+        # The label means nothing to a cluster that never ran flannel.
+        v.validate_cluster_network_driver(template, cilium)
+        v.validate_cluster_network_driver(template, cilium, 'cilium')
+
+    def test_running_cluster_moves_from_flannel_to_cilium_only(self):
+        template = self._template()
+        v.validate_cluster_network_driver(
+            template, {'network_driver': 'cilium'}, 'flannel')
+        v.validate_cluster_network_driver(template, {}, 'flannel')
+        v.validate_cluster_network_driver(
+            template, {'network_driver': 'cilium'}, 'cilium')
+        # Back to flannel, by label or by dropping the label.
+        self._rejects_network_driver(
+            template, {'network_driver': 'flannel'}, 'cilium')
+        self._rejects_network_driver(template, {}, 'cilium')
+        self._rejects_network_driver(
+            template, {'network_driver': 'cilium'}, 'calico')
+
+    def test_running_cluster_never_moves_between_other_drivers(self):
+        self._rejects_network_driver(self._template('flannel'), {}, 'calico')
+        self._rejects_network_driver(self._template('calico'), {}, 'flannel')
+        self._rejects_network_driver(
+            self._template('calico'), {'network_driver': 'flannel'},
+            'calico')
+
+    def test_label_from_before_it_selected_a_driver_is_left_alone(self):
+        # Free-form until now: it must not fail every later request.
+        v.validate_cluster_network_driver(
+            self._template(), {'network_driver': 'calico'}, 'flannel',
+            'calico')
+        self._rejects_network_driver(
+            self._template(), {'network_driver': 'calico'}, 'flannel')
+        # A label the new cluster inherits from its template.
+        v.validate_cluster_network_driver(
+            self._template(), {'network_driver': 'calico'},
+            stored_label='calico')
+
+    def test_label_never_replaces_a_driver_it_cannot_name(self):
+        template = self._template('calico')
+        self._rejects_network_driver(template, {'network_driver': 'cilium'})
+        # Stored before it selected a driver: the cluster stays on calico.
+        v.validate_cluster_network_driver(
+            template, {'network_driver': 'flannel'}, 'calico', 'flannel')
+        self.assertEqual('calico', k8s_template_def.network_driver(
+            {'network_driver': 'cilium'}, template))
+
+    def test_network_driver_of_another_coe_is_not_checked(self):
+        v.validate_cluster_network_driver(
+            self._template('docker', coe='swarm'),
+            {'network_driver': 'anything'}, 'cilium')
 
     def test_validate_cluster_properties(self):
         allowed_properties = v.cluster_update_allowed_properties

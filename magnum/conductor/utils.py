@@ -21,11 +21,23 @@ from pycadf import resource
 from wsme import types as wtypes
 
 from magnum.common import clients
+from magnum.common import exception
 from magnum.common import rpc
 from magnum.objects import cluster
 from magnum.objects import cluster_template
 from magnum.objects import fields
 from magnum.objects import nodegroup
+
+
+def refused_update_status(error):
+    """Status of a cluster or nodegroup whose update the driver refused.
+
+    A stack that is still updating has not failed: the record stays in
+    progress, so the status poller keeps reading it.
+    """
+    if isinstance(error, exception.OperationInProgress):
+        return fields.ClusterStatus.UPDATE_IN_PROGRESS
+    return fields.ClusterStatus.UPDATE_FAILED
 
 
 def retrieve_cluster(context, cluster_ident):
@@ -184,6 +196,9 @@ def _get_nodegroup_object(context, cluster, node_count, is_master=False):
     else:
         ng.flavor_id = cluster.flavor_id or cluster.cluster_template.flavor_id
         ng.role = "worker"
+        # Masters always boot the template image.
+        ng.image_id = ((cluster.labels or {}).get('worker_image_id') or
+                       ng.image_id)
     ng.name = "default-%s" % ng.role
     ng.is_default = True
     ng.status = fields.ClusterStatus.CREATE_IN_PROGRESS
