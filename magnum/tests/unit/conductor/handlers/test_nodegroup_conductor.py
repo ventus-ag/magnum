@@ -195,6 +195,17 @@ class TestHandler(db_base.DbTestCase):
                          self.nodegroup.status)
 
     @patch('magnum.drivers.common.driver.Driver.get_driver')
+    def test_nodegroup_delete_saves_the_status(self, mock_get_driver):
+        mock_get_driver.return_value = mock.MagicMock()
+        nodegroup = mock.MagicMock()
+        saved = []
+        nodegroup.save.side_effect = lambda: saved.append(nodegroup.status)
+
+        self.handler.nodegroup_delete(self.context, self.cluster, nodegroup)
+
+        self.assertEqual([fields.ClusterStatus.DELETE_IN_PROGRESS], saved)
+
+    @patch('magnum.drivers.common.driver.Driver.get_driver')
     def test_nodegroup_delete_stack_not_found(self, mock_get_driver):
         mock_driver = mock.MagicMock()
         mock_get_driver.return_value = mock_driver

@@ -531,18 +531,21 @@ class TestPost(NodeGroupControllerTest):
         (cluster, ng), _ = self.mock_ng_create.call_args
         self.assertEqual(cluster.labels, ng.labels)
 
-    def test_create_nodegroup_as_admin(self):
+    def test_create_nodegroup_from_another_project_is_refused(self):
         cluster_uuid = uuidutils.generate_uuid()
         cluster = obj_utils.create_test_cluster(self.context, uuid=cluster_uuid,
                                                 project_id='other-project')
         url = "/clusters/%s/nodegroups" % cluster.uuid
         ng_dict = apiutils.nodegroup_post_data(name='admin_ng')
 
-        response = self.post_json(url, ng_dict, headers=self.admin_headers)
+        # Only an admin gets to see the cluster of another project.
+        with mock.patch('magnum.api.controllers.v1.nodegroup.'
+                        '_get_cluster_resource', return_value=cluster):
+            response = self.post_json(url, ng_dict, expect_errors=True)
 
-        self.assertEqual('application/json', response.content_type)
-        self.assertEqual(202, response.status_int)
-        self.assertEqual(cluster.project_id, response.json['project_id'])
+        self.assertEqual(400, response.status_int)
+        self.assertIn('other-project', response.json['errors'][0]['detail'])
+        self.assertFalse(self.mock_ng_create.called)
 
 
 class TestDelete(NodeGroupControllerTest):

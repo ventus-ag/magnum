@@ -4134,7 +4134,8 @@ class HeatPoller(object):
                     self._sync_cluster_status(stack)
                 self._nodegroup_failed(stack)
         except heatexc.NotFound:
-            self._sync_missing_heat_stack()
+            if self._sync_missing_heat_stack():
+                return
         return NodeGroupStatus(
             name=self.nodegroup.name,
             status=self.nodegroup.status,
@@ -4262,14 +4263,19 @@ class HeatPoller(object):
         )
 
     def _sync_missing_heat_stack(self):
+        """Returns True when the nodegroup record went with its stack."""
         if self.nodegroup.status == fields.ClusterStatus.DELETE_IN_PROGRESS:
+            if not self.nodegroup.is_default:
+                # A stack that is gone never reads DELETE_COMPLETE.
+                self.nodegroup.destroy()
+                return True
             self._sync_missing_stack(fields.ClusterStatus.DELETE_COMPLETE)
-            if self.nodegroup.is_default:
-                self._check_delete_complete()
+            self._check_delete_complete()
         elif self.nodegroup.status == fields.ClusterStatus.CREATE_IN_PROGRESS:
             self._sync_missing_stack(fields.ClusterStatus.CREATE_FAILED)
         elif self.nodegroup.status == fields.ClusterStatus.UPDATE_IN_PROGRESS:
             self._sync_missing_stack(fields.ClusterStatus.UPDATE_FAILED)
+        return False
 
     def _check_delete_complete(self):
         default_ng_statuses = [ng.status for ng in self.default_ngs]
@@ -4282,7 +4288,7 @@ class HeatPoller(object):
     def _sync_missing_stack(self, new_status):
         self.nodegroup.status = new_status
         self.nodegroup.status_reason = (
-            _("Stack with id %s not found in Heat.") % self.cluster.stack_id
+            _("Stack with id %s not found in Heat.") % self.nodegroup.stack_id
         )
         self.nodegroup.save()
         LOG.info(

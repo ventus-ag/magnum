@@ -149,7 +149,10 @@ class Handler(object):
         LOG.debug("nodegroup_conductor nodegroup_delete")
         cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
         cluster.save()
+        # Saved: a stack that is already gone is only told apart by the
+        # status poll, which reads the nodegroup record.
         nodegroup.status = fields.ClusterStatus.DELETE_IN_PROGRESS
+        nodegroup.save()
 
         try:
             cluster_driver = driver.Driver.get_driver_for_cluster(context,

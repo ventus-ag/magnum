@@ -485,6 +485,12 @@ class NodeGroupController(base.Controller):
         policy.enforce(context, 'nodegroup:create', action='nodegroup:create')
         cluster = _get_cluster_resource(cluster_id,
                                         'nodegroup:create_all_projects')
+        if context.project_id != cluster.project_id:
+            # The node stack is created with the caller's token: it would
+            # land in the caller's project, out of the cluster's sight.
+            raise exception.InvalidParameterValue(
+                "A nodegroup is created from the project of its cluster "
+                "(%s)." % cluster.project_id)
         # Before we start, we need to check that the cluster has an
         # api_address. If not, just fail.
         if 'api_address' not in cluster or not cluster.api_address:

@@ -710,10 +710,20 @@ class TestHeatPoller(base.TestCase):
         ng = self._create_nodegroup(
             cluster, 'ng1', 'stack2',
             stack_status=cluster_status.DELETE_IN_PROGRESS, stack_missing=True)
+        cluster.status = cluster_status.UPDATE_IN_PROGRESS
         poller.poll_and_check()
         for def_ng in self.def_ngs:
             self.assertEqual(cluster_status.CREATE_COMPLETE, def_ng.status)
-        self.assertEqual(cluster_status.DELETE_COMPLETE, ng.status)
+        self.assertEqual(1, ng.destroy.call_count)
+        self.assertEqual(cluster_status.UPDATE_COMPLETE, cluster.status)
+
+    def test_stack_not_found_names_the_stack_of_the_nodegroup(self):
+        cluster, poller = self.setup_poll_test()
+        ng = self._create_nodegroup(
+            cluster, 'ng1', 'stack2',
+            stack_status=cluster_status.CREATE_IN_PROGRESS, stack_missing=True)
+        poller.poll_and_check()
+        self.assertIn('stack2', ng.status_reason)
 
     def test_poll_and_check_failed_default_ng(self):
         cluster, poller = self.setup_poll_test(
