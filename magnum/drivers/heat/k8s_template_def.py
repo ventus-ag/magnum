@@ -127,6 +127,28 @@ def kube_files_param(labels):
     return base64.b64encode(packed).decode('ascii')
 
 
+RECONCILER_PIN_LABELS = frozenset((
+    'reconciler_version', 'reconciler_binary_url',
+    'reconciler_binary_url_sha256'))
+
+
+def addon_label_values(labels, names):
+    """Template parameters for the named labels a cluster sets.
+
+    A reconciler pin without its label is "", the template default (the
+    latest release): an update then clears a removed pin from the stack
+    instead of keeping the pinned binary on every node.
+    """
+    values = {}
+    for name in names:
+        value = labels.get(name)
+        if value:
+            values[name] = value
+        elif name in RECONCILER_PIN_LABELS:
+            values[name] = ''
+    return values
+
+
 """kubernetes ports """
 KUBE_SECURE_PORT = '6443'
 KUBE_INSECURE_PORT = '8080'

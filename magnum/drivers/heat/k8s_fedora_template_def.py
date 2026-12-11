@@ -96,10 +96,8 @@ class K8sFedoraTemplateDefinition(k8s_template_def.K8sTemplateDefinition):
 
         labels = self._get_relevant_labels(cluster, kwargs)
 
-        for label in self.addon_label_params:
-            label_value = labels.get(label)
-            if label_value:
-                extra_params[label] = label_value
+        extra_params.update(k8s_template_def.addon_label_values(
+            labels, self.addon_label_params))
 
         self._set_service_account_params(context, cluster, extra_params)
 
