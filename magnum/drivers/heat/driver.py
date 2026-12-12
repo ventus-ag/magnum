@@ -1443,7 +1443,8 @@ class HeatDriver(driver.Driver):
                 params["ca_key"] = ca_key
         return params
 
-    def _reconfigure_workers(self, osc, cluster, heat_params):
+    def _reconfigure_workers(self, osc, cluster, heat_params,
+                             removed_labels=()):
         """Push changed label-derived params to the worker members.
 
         Parameters only, and only what differs: a master-only change
@@ -1464,7 +1465,8 @@ class HeatDriver(driver.Driver):
             if (nodegroup.is_default or nodegroup.role == "master"
                     or not nodegroup.stack_id):
                 continue
-            self._sync_cluster_wide_labels(cluster, nodegroup)
+            self._sync_cluster_wide_labels(cluster, nodegroup,
+                                           removed_labels)
             targets.append((nodegroup.stack_id, nodegroup,
                             CLUSTER_WIDE_NODE_PARAMS))
         for parent_stack_id, nodegroup, keys in targets:
@@ -1498,6 +1500,23 @@ class HeatDriver(driver.Driver):
                     disable_rollback=True,
                 )
         return held
+
+    def _reset_removed_labels(self, template_path, params, removed_labels):
+        """Give a label this update removed the template default, as a create
+        would. A label never set keeps what the nodes have: defaults change
+        between releases and must not flip a running cluster."""
+        keys = [key for key in removed_labels
+                if params.get(key) is None
+                and key in self._member_owned_params()]
+        if not keys:
+            return
+        _, template = template_utils.get_template_contents(
+            template_path, fetch_child=False)
+        declared = template.get("parameters") or {}
+        for key in keys:
+            default = (declared.get(key) or {}).get("default")
+            if default is not None:
+                params[key] = default
 
     @staticmethod
     def _sync_parent_params(stack_id, params):
@@ -1581,7 +1600,7 @@ class HeatDriver(driver.Driver):
                 engine.dispose()
 
     @staticmethod
-    def _sync_cluster_wide_labels(cluster, nodegroup):
+    def _sync_cluster_wide_labels(cluster, nodegroup, removed_labels=()):
         """Copy the cluster-wide node switches onto an extra pool's labels so
         a later upgrade of that pool (rendered from its labels) keeps them."""
         cluster_labels = cluster.labels or {}
@@ -1589,6 +1608,8 @@ class HeatDriver(driver.Driver):
         for key in CLUSTER_WIDE_NODE_PARAMS:
             if key in cluster_labels:
                 labels[key] = cluster_labels[key]
+            elif key in removed_labels:
+                labels.pop(key, None)
         if labels != (nodegroup.labels or {}):
             nodegroup.labels = labels
             nodegroup.save()
@@ -2259,7 +2280,7 @@ class HeatDriver(driver.Driver):
     def update_cluster(self, context, cluster, scale_manager=None, rollback=False):
         self._update_stack(context, cluster, scale_manager, rollback)
 
-    def reconfigure_cluster(self, context, cluster):
+    def reconfigure_cluster(self, context, cluster, removed_labels=()):
         """Re-extract template params from cluster labels and push directly
         to each node's child stack. Used for label-only updates (enable/disable
         addons, change chart versions) without a full Kubernetes upgrade.
@@ -2281,7 +2302,9 @@ class HeatDriver(driver.Driver):
 
         # Re-extract full template definition with updated labels.
         # This picks up all label changes (addon flags, chart versions, etc.)
-        _, heat_params, _ = self._extract_template_definition(context, cluster)
+        template_path, heat_params, _ = self._extract_template_definition(
+            context, cluster)
+        self._reset_removed_labels(template_path, heat_params, removed_labels)
 
         # Filter out None values — these are params not set in cluster
         # labels/template (e.g. etcd_volume_size comes from the cluster
@@ -2361,7 +2384,8 @@ class HeatDriver(driver.Driver):
             osc.heat().stacks.update(stack_id, **nodegroup_fields)
             self.stack_update_accepted = True
 
-        held = self._reconfigure_workers(osc, cluster, heat_params)
+        held = self._reconfigure_workers(osc, cluster, heat_params,
+                                         removed_labels)
         owned = self._member_owned_params() - {"timestamp_upgrade"}
         self._sync_parent_params(cluster.stack_id, {
             key: value for key, value in heat_params.items()

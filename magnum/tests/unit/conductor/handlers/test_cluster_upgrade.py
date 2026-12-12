@@ -179,7 +179,7 @@ class TestClusterLabelUpdate(db_base.DbTestCase):
         self.assertEqual(cluster_status.UPDATE_FAILED, cluster.status)
 
     def test_labels_a_node_may_hold_already_stay(self):
-        def fail_late(*args):
+        def fail_late(*args, **kwargs):
             self.driver.stack_update_accepted = True
             raise exc.HTTPInternalServerError()
         self.driver.reconfigure_cluster.side_effect = fail_late
@@ -187,3 +187,12 @@ class TestClusterLabelUpdate(db_base.DbTestCase):
         self.assertRaises(exc.HTTPInternalServerError, self._relabel)
 
         self.assertEqual([self.NEW_LABELS] * 3, self._stored_labels())
+
+    def test_the_driver_is_told_which_labels_went(self):
+        self.NEW_LABELS = {}
+
+        self._relabel()
+
+        self.driver.reconfigure_cluster.assert_called_once_with(
+            self.context, self.cluster,
+            removed_labels=frozenset(['network_driver']))

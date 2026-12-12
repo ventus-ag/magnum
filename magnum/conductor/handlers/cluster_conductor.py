@@ -213,7 +213,10 @@ class Handler(object):
                     ng.labels = cluster.labels.copy()
                     ng.save()
 
-                cluster_driver.reconfigure_cluster(context, cluster)
+                cluster_driver.reconfigure_cluster(
+                    context, cluster, removed_labels=frozenset(
+                        set(previous_labels[0] or {}) -
+                        set(cluster.labels or {})))
             else:
                 # Node count change (scaling) — original behavior.
                 manager = scale_manager.get_scale_manager(

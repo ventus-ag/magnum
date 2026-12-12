@@ -1583,6 +1583,56 @@ class TestMemberOwnedParams(base.TestCase):
         osc.heat.return_value.stacks.update.assert_not_called()
         self.assertEqual({'cluster-stack': {'kubelet_options'}}, held)
 
+    def test_a_removed_label_takes_the_template_default(self):
+        driver = DummyKubernetesDriver()
+        driver.definition.label_derived_params.return_value = frozenset(
+            ('os_autoupgrade_enabled', 'metrics_server_enabled',
+             'kubeapi_options', 'kube_tag'))
+        params = {'os_autoupgrade_enabled': None,
+                  'metrics_server_enabled': None,
+                  'kubeapi_options': '', 'kube_tag': None}
+        template = {'parameters': {
+            'os_autoupgrade_enabled': {'type': 'boolean', 'default': False},
+            'metrics_server_enabled': {'type': 'boolean', 'default': True},
+            'kubeapi_options': {'type': 'string', 'default': ''},
+            'kube_tag': {'type': 'string', 'default': 'v1.30.0'}}}
+
+        with mock.patch.object(heat_driver.template_utils,
+                               'get_template_contents',
+                               return_value=({}, template)) as contents:
+            driver._reset_removed_labels(
+                'kubecluster.yaml', params,
+                {'os_autoupgrade_enabled', 'kubeapi_options', 'kube_tag',
+                 'some_label'})
+
+        # metrics_server_enabled was never set: it keeps what the nodes have.
+        self.assertEqual({'os_autoupgrade_enabled': False,
+                          'metrics_server_enabled': None,
+                          'kubeapi_options': '', 'kube_tag': None}, params)
+        contents.assert_called_once_with('kubecluster.yaml',
+                                         fetch_child=False)
+
+    def test_no_removed_label_reads_no_template(self):
+        driver = DummyKubernetesDriver()
+        with mock.patch.object(heat_driver.template_utils,
+                               'get_template_contents') as contents:
+            driver._reset_removed_labels('kubecluster.yaml',
+                                         {'metrics_server_enabled': None}, ())
+        contents.assert_not_called()
+
+    def test_a_removed_cluster_wide_label_leaves_the_pools(self):
+        cluster = mock.MagicMock(labels={'network_driver': 'cilium'})
+        pool = mock.MagicMock(labels={'os_autoupgrade_enabled': 'true',
+                                      'network_driver': 'flannel',
+                                      'kubelet_options': '--x'})
+
+        heat_driver.KubernetesDriver._sync_cluster_wide_labels(
+            cluster, pool, {'os_autoupgrade_enabled'})
+
+        self.assertEqual({'network_driver': 'cilium',
+                          'kubelet_options': '--x'}, pool.labels)
+        pool.save.assert_called_once_with()
+
     def test_reconfigure_cluster_stores_the_labels_in_the_parents(self):
         driver = DummyKubernetesDriver()
         driver.definition.label_derived_params.return_value = frozenset(
