@@ -13,6 +13,8 @@
 import base64
 import datetime
 import json
+import shutil
+import tempfile
 from unittest import mock
 from unittest.mock import patch
 
@@ -20,6 +22,7 @@ import eventlet
 from heatclient import exc as heatexc
 from oslo_utils import timeutils
 from oslo_utils import uuidutils
+import sqlalchemy
 
 from magnum.common import exception
 from magnum.conductor import utils as conductor_utils
@@ -1574,10 +1577,125 @@ class TestMemberOwnedParams(base.TestCase):
         driver._get_nested_stack_ids = mock.MagicMock(
             return_value=['worker-0'])
 
-        driver._reconfigure_workers(osc, cluster,
-                                    {'kubelet_options': '--max-pods=50'})
+        held = driver._reconfigure_workers(
+            osc, cluster, {'kubelet_options': '--max-pods=50'})
 
         osc.heat.return_value.stacks.update.assert_not_called()
+        self.assertEqual({'cluster-stack': {'kubelet_options'}}, held)
+
+    def test_reconfigure_cluster_stores_the_labels_in_the_parents(self):
+        driver = DummyKubernetesDriver()
+        driver.definition.label_derived_params.return_value = frozenset(
+            ('kubeapi_options', 'kubelet_options', 'os_autoupgrade_enabled'))
+        driver._extract_template_definition = mock.MagicMock(
+            return_value=(None, {'kubeapi_options': '--oidc',
+                                 'kubelet_options': '--max-pods=50',
+                                 'os_autoupgrade_enabled': 'true',
+                                 'ca_rotation_id': ''}, None))
+        driver._preserve_live_ca_rotation_id = mock.MagicMock()
+        driver._get_nested_stack_ids = mock.MagicMock(return_value=[])
+        driver._get_nested_stack_update_template_fields = mock.MagicMock(
+            return_value={'template': {}, 'files': {}})
+        driver._clear_orphaned_software_deployments = mock.MagicMock()
+        driver._get_cluster_osc = mock.MagicMock()
+        driver._sync_parent_params = mock.MagicMock()
+        driver._reconfigure_workers = mock.MagicMock(
+            return_value={'cluster-stack': {'kubelet_options'}})
+        driver._get_nested_stack_ids = mock.MagicMock(
+            return_value=['master-0'])
+        driver._config_backing_row_missing = mock.MagicMock(
+            return_value=False)
+        driver._get_merged_stack_parameters = mock.MagicMock(
+            return_value={})
+        driver._get_update_timeout = mock.MagicMock(return_value=60)
+        master = mock.MagicMock(role='master', stack_id='cluster-stack',
+                                is_default=True)
+        pool = mock.MagicMock(role='worker', stack_id='pool-stack',
+                              is_default=False)
+        cluster = self._cluster(master, pool)
+        cluster.stack_id = 'cluster-stack'
+
+        driver.reconfigure_cluster(mock.sentinel.ctx, cluster)
+
+        self.assertEqual(
+            [mock.call('cluster-stack', {'kubeapi_options': '--oidc',
+                                         'os_autoupgrade_enabled': 'true'}),
+             mock.call('pool-stack', {'os_autoupgrade_enabled': 'true'})],
+            driver._sync_parent_params.call_args_list)
+
+
+class TestSyncParentParams(base.TestCase):
+
+    def setUp(self):
+        super(TestSyncParentParams, self).setUp()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        self.url = 'sqlite:///%s/heat.db' % tmp
+        self.engine = sqlalchemy.create_engine(self.url)
+        self.addCleanup(self.engine.dispose)
+        template = {'parameters': {
+            'kubeapi_options': {'type': 'string', 'default': ''},
+            'os_autoupgrade_enabled': {'type': 'string', 'default': 'false'},
+            'ca_key': {'type': 'string', 'hidden': True}}}
+        environment = {'parameters': {'kubeapi_options': '', 'ca_key': 'K'},
+                       'encrypted_param_names': [],
+                       'resource_registry': {}}
+        with self.engine.begin() as conn:
+            conn.execute(sqlalchemy.text(
+                "CREATE TABLE raw_template (id INTEGER PRIMARY KEY, "
+                "template TEXT, environment TEXT)"))
+            conn.execute(sqlalchemy.text(
+                "CREATE TABLE stack (id TEXT, raw_template_id INTEGER, "
+                "status TEXT, deleted_at TEXT)"))
+            conn.execute(sqlalchemy.text(
+                "INSERT INTO raw_template VALUES (7, :t, :e)"),
+                {'t': json.dumps(template), 'e': json.dumps(environment)})
+            conn.execute(sqlalchemy.text(
+                "INSERT INTO stack VALUES ('root', 7, 'COMPLETE', NULL)"))
+        CONF.set_override('heat_db_connection', self.url,
+                          group='cluster_heat')
+
+    def _stored(self):
+        with self.engine.connect() as conn:
+            environment = conn.execute(sqlalchemy.text(
+                "SELECT environment FROM raw_template WHERE id = 7")).scalar()
+        return json.loads(environment)['parameters']
+
+    def test_stores_what_the_members_were_given(self):
+        heat_driver.KubernetesDriver._sync_parent_params('root', {
+            'kubeapi_options': '--oidc', 'os_autoupgrade_enabled': 'true',
+            'not_declared': 'x'})
+
+        self.assertEqual({'kubeapi_options': '--oidc',
+                          'os_autoupgrade_enabled': 'true',
+                          'ca_key': 'K'}, self._stored())
+
+    def test_leaves_values_it_already_holds(self):
+        heat_driver.KubernetesDriver._sync_parent_params('root', {
+            'kubeapi_options': '', 'os_autoupgrade_enabled': 'False'})
+
+        self.assertEqual({'kubeapi_options': '', 'ca_key': 'K'},
+                         self._stored())
+
+    def test_leaves_an_updating_stack_alone(self):
+        with self.engine.begin() as conn:
+            conn.execute(sqlalchemy.text(
+                "UPDATE stack SET status = 'IN_PROGRESS'"))
+
+        heat_driver.KubernetesDriver._sync_parent_params('root', {
+            'kubeapi_options': '--oidc'})
+
+        self.assertEqual({'kubeapi_options': '', 'ca_key': 'K'},
+                         self._stored())
+
+    def test_without_the_db_connection_it_writes_nothing(self):
+        CONF.set_override('heat_db_connection', None, group='cluster_heat')
+
+        heat_driver.KubernetesDriver._sync_parent_params('root', {
+            'kubeapi_options': '--oidc'})
+
+        self.assertEqual({'kubeapi_options': '', 'ca_key': 'K'},
+                         self._stored())
 
 
 class TestKubeFilesParam(base.TestCase):

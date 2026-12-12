@@ -1451,8 +1451,11 @@ class HeatDriver(driver.Driver):
         kube-proxy options, cloud_provider_enabled and os_autoupgrade_enabled
         still reach them. Extra pools render from their own labels and only
         take the cluster-wide node switches.
+
+        Returns, per parent stack, the params a legacy member was not given.
         """
         owned = self._member_owned_params() - {"timestamp_upgrade"}
+        held = collections.defaultdict(set)
         targets = []
         worker_ng = cluster.default_ng_worker
         if worker_ng is not None and worker_ng.stack_id:
@@ -1470,18 +1473,19 @@ class HeatDriver(driver.Driver):
                 current = heat_tdef.omit_masked_heat_parameters(dict(
                     osc.heat().stacks.get(
                         stack_id, resolve_outputs=False).parameters or {}))
+                changed = {
+                    key: value for key, value in heat_params.items()
+                    if key in keys and key in current
+                    and not _heat_param_equal(current[key], value)
+                }
                 if "reconciler_version" not in current:
                     # Pre-reconciler member: a parameters update would re-run
                     # its legacy bash fragments. It converges on upgrade.
                     LOG.info("Not reconfiguring legacy worker stack %s of "
                              "cluster %s; upgrade the cluster to migrate it",
                              stack_id, cluster.uuid)
+                    held[parent_stack_id].update(changed)
                     continue
-                changed = {
-                    key: value for key, value in heat_params.items()
-                    if key in keys and key in current
-                    and not _heat_param_equal(current[key], value)
-                }
                 if not changed:
                     continue
                 LOG.info("Reconfiguring cluster %s worker stack %s: %s",
@@ -1493,6 +1497,88 @@ class HeatDriver(driver.Driver):
                     timeout_mins=self._get_update_timeout(cluster),
                     disable_rollback=True,
                 )
+        return held
+
+    @staticmethod
+    def _sync_parent_params(stack_id, params):
+        """Store in a parent stack's environment what its members were given.
+
+        Every update of the parent re-renders its members from it, the
+        auto-healer's too (mark unhealthy + PATCH, never through magnum): a
+        parent left on the old values reverts the labels on the nodes. A Heat
+        update of the parent would roll the masters; the stored environment
+        changes nothing on a node.
+        """
+        if not stack_id or not params:
+            return
+        conn_url = cfg.CONF.cluster_heat.heat_db_connection
+        if not conn_url:
+            LOG.warning("Stack %s keeps its old %s: without [cluster_heat] "
+                        "heat_db_connection its next update, the "
+                        "auto-healer's included, reverts them on the nodes",
+                        stack_id, sorted(params))
+            return
+        engine = None
+        try:
+            import sqlalchemy
+
+            engine = sqlalchemy.create_engine(conn_url)
+            with engine.begin() as conn:
+                row = conn.execute(
+                    sqlalchemy.text(
+                        "SELECT rt.id, rt.template, rt.environment "
+                        "FROM stack s "
+                        "JOIN raw_template rt ON rt.id = s.raw_template_id "
+                        "WHERE s.id = :sid AND s.deleted_at IS NULL"
+                    ),
+                    {"sid": stack_id},
+                ).fetchone()
+                if not row:
+                    return
+                template_id, template, environment = row
+                template = json.loads(template) if template else {}
+                declared = (template.get("parameters") or
+                            template.get("Parameters") or {})
+                env = json.loads(environment) if environment else {}
+                stored = env.setdefault("parameters", {})
+                hidden = set(env.get("encrypted_param_names") or ())
+                changed = []
+                for key, value in sorted(params.items()):
+                    if key not in declared or key in hidden:
+                        continue
+                    current = stored.get(
+                        key, (declared[key] or {}).get("default"))
+                    if (current is not None and
+                            _heat_param_equal(current, value)):
+                        continue
+                    stored[key] = value
+                    changed.append(key)
+                if not changed:
+                    return
+                # A stack that started an update since has a new template.
+                result = conn.execute(
+                    sqlalchemy.text(
+                        "UPDATE raw_template SET environment = :env "
+                        "WHERE id = :tid AND id = ("
+                        "SELECT raw_template_id FROM stack WHERE id = :sid "
+                        "AND status <> 'IN_PROGRESS' "
+                        "AND deleted_at IS NULL)"
+                    ),
+                    {"env": json.dumps(env), "tid": template_id,
+                     "sid": stack_id},
+                )
+            if result.rowcount:
+                LOG.info("Stored %s in the parameters of stack %s",
+                         changed, stack_id)
+            else:
+                LOG.warning("Stack %s is updating; its stored %s stay old",
+                            stack_id, changed)
+        except Exception as exc:
+            LOG.warning("Could not store the reconfigured parameters of "
+                        "stack %s: %s", stack_id, exc)
+        finally:
+            if engine is not None:
+                engine.dispose()
 
     @staticmethod
     def _sync_cluster_wide_labels(cluster, nodegroup):
@@ -2275,7 +2361,19 @@ class HeatDriver(driver.Driver):
             osc.heat().stacks.update(stack_id, **nodegroup_fields)
             self.stack_update_accepted = True
 
-        self._reconfigure_workers(osc, cluster, heat_params)
+        held = self._reconfigure_workers(osc, cluster, heat_params)
+        owned = self._member_owned_params() - {"timestamp_upgrade"}
+        self._sync_parent_params(cluster.stack_id, {
+            key: value for key, value in heat_params.items()
+            if key in owned and key not in held.get(cluster.stack_id, ())})
+        for nodegroup in cluster.nodegroups:
+            if (nodegroup.is_default or nodegroup.role == "master"
+                    or not nodegroup.stack_id):
+                continue
+            self._sync_parent_params(nodegroup.stack_id, {
+                key: value for key, value in heat_params.items()
+                if key in CLUSTER_WIDE_NODE_PARAMS
+                and key not in held.get(nodegroup.stack_id, ())})
 
     def create_nodegroup(self, context, cluster, nodegroup):
         stack = self._create_stack(
