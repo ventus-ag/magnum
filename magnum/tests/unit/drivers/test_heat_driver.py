@@ -1916,6 +1916,8 @@ class TestUpgradeWorkerImage(base.TestCase):
         super(TestUpgradeWorkerImage, self).setUp()
         self.driver = self.driver_module.Driver()
         self.disk_bus = {}
+        # Data hash per image name: copies of one file share it.
+        self.hashes = {}
         self.deleted_images = set()
         # Names that are one Glance image.
         self.image_ids = {}
@@ -1957,11 +1959,7 @@ class TestUpgradeWorkerImage(base.TestCase):
             lambda stack_id, **kwargs: stacks.get(stack_id, stack))
         osc.heat.return_value.resources.list.return_value = [
             mock.MagicMock(physical_resource_id=member) for member in stacks]
-        osc.glance.return_value.images.list.side_effect = (
-            lambda filters: [{'id': self.image_ids.get(name, name),
-                              'hw_disk_bus': self.disk_bus.get(name)}
-                             for name in [filters['name']]
-                             if name not in self.deleted_images])
+        osc.glance.return_value.images.list.side_effect = self._images
         template = {'parameters': {name: {} for name in self.PARAMS}}
         image_ng = nodegroup if nodegroup.role != 'master' else self.worker
         extracted = ('kubecluster.yaml',
@@ -2004,6 +2002,18 @@ class TestUpgradeWorkerImage(base.TestCase):
                                self.template, max_batch_size, nodegroup)
         _, update_kwargs = osc.heat.return_value.stacks.update.call_args
         return update_kwargs['parameters']
+
+    def _images(self, filters):
+        if 'os_hash_value' in filters:
+            names = [name for name in sorted(self.hashes)
+                     if self.hashes[name] == filters['os_hash_value']]
+        else:
+            names = [filters['name']]
+        return [{'id': self.image_ids.get(name, name),
+                 'hw_disk_bus': self.disk_bus.get(name),
+                 'os_hash_value': self.hashes.get(name),
+                 'os_distro': 'fedora-coreos'}
+                for name in names if name not in self.deleted_images]
 
     def test_default_workers_take_the_template_image(self):
         params = self._upgrade(self.worker)
@@ -2065,6 +2075,30 @@ class TestUpgradeWorkerImage(base.TestCase):
         self.assertEqual('fcos-scsi', params['minion_image'])
         self.assertEqual(3, params['update_max_batch_size'])
         self.assertEqual('fcos-scsi', self.worker.image_id)
+
+    def test_pool_on_another_disk_bus_takes_the_copy_on_its_bus(self):
+        self.worker.image_id = 'fcos-scsi'
+        self.disk_bus.update({'fcos-scsi': 'scsi', 'fcos-new-scsi': 'scsi'})
+        self.hashes.update({'fcos-new': 'new-data',
+                            'fcos-new-scsi': 'new-data',
+                            'fcos-scsi': 'old-data'})
+
+        params = self._upgrade(self.worker, stack_image='fcos-scsi')
+
+        self.assertEqual('fcos-new-scsi', params['minion_image'])
+        self.assertEqual(1, params['update_max_batch_size'])
+        self.assertEqual('fcos-new-scsi', self.worker.image_id)
+
+    def test_pool_already_on_the_copy_keeps_the_requested_batch_size(self):
+        self.worker.image_id = 'fcos-new-scsi'
+        self.disk_bus['fcos-new-scsi'] = 'scsi'
+        self.hashes.update({'fcos-new': 'new-data',
+                            'fcos-new-scsi': 'new-data'})
+
+        params = self._upgrade(self.worker, stack_image='fcos-new-scsi')
+
+        self.assertEqual('fcos-new-scsi', params['minion_image'])
+        self.assertEqual(3, params['update_max_batch_size'])
 
     def test_pool_whose_image_was_deleted_takes_the_template_image(self):
         self.deleted_images.add('fcos-old')

@@ -3609,9 +3609,10 @@ class KubernetesDriver(HeatDriver):
         and volumes), and every member added later boots the same image.
         Masters carry etcd and keep theirs.
 
-        The pool keeps its image when the template did not change its own,
-        when the pool chose a disk bus the template image lacks (it would
-        lose its volume attach ceiling), and when a rebuild would strand a
+        A pool on another disk bus than the template image takes the copy
+        of that image on its own bus; without one it keeps its image (it
+        would lose its volume attach ceiling). It keeps it as well when the
+        template did not change its own, and when a rebuild would strand a
         server.
         """
         new_image = cluster_template.image_id
@@ -3621,9 +3622,13 @@ class KubernetesDriver(HeatDriver):
             return None
         try:
             with eventlet.Timeout(IMAGE_CHECK_TIMEOUT):
-                if (self._image_disk_bus(osc, new_image) !=
-                        self._pool_disk_bus(osc, nodegroup.image_id)):
+                bus = self._pool_disk_bus(osc, nodegroup.image_id)
+                if self._image_disk_bus(osc, new_image) != bus:
+                    new_image = self._image_on_bus(osc, new_image, bus)
+                if not new_image:
                     reason = "its image uses another disk bus"
+                elif self._same_image(osc, new_image, nodegroup.image_id):
+                    return None
                 else:
                     stale = self._stale_boot_config_servers(
                         context, osc, nodegroup)
@@ -3635,9 +3640,28 @@ class KubernetesDriver(HeatDriver):
         if reason:
             LOG.warning("Nodegroup %s keeps image %s instead of template "
                         "image %s: %s", nodegroup.uuid, nodegroup.image_id,
-                        new_image, reason)
+                        cluster_template.image_id, reason)
             return None
         return new_image
+
+    def _image_on_bus(self, osc, image_ref, bus):
+        """ID of the copy of an image on another disk bus, or None.
+
+        Glance keeps the bus on the image, so an operator uploads the same
+        file twice; the data hash ties the copies, whatever their names.
+        """
+        image = self._glance_image(osc, image_ref)
+        data = image.get("os_hash_value")
+        if not data:
+            return None
+        copies = sorted(
+            copy["id"] for copy in osc.glance().images.list(
+                filters={"os_hash_value": data})
+            if copy["id"] != image["id"]
+            and copy.get("status", "active") == "active"
+            and copy.get("os_distro") == image.get("os_distro")
+            and (copy.get("hw_disk_bus") or "virtio") == bus)
+        return copies[0] if copies else None
 
     def upgrade_cluster(
         self,
