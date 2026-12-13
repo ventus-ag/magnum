@@ -723,7 +723,10 @@ class ClustersController(base.Controller):
                     "The worker_image_id label only names the image a "
                     "cluster is created with; change the image_id of the "
                     "worker nodegroup instead."))
-            cluster.labels = new_cluster.labels
+            labels = dict(new_cluster.labels or {})
+            k8s_template_def.stamp_network_driver_change(
+                cluster.labels, template, labels, template)
+            cluster.labels = labels
 
         return (cluster, node_count,
                 new_cluster.health_status, new_cluster.health_status_reason,

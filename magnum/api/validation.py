@@ -247,7 +247,7 @@ def validate_cluster_network_driver(cluster_template, labels, current=None,
 
     ``labels`` and ``cluster_template`` describe the cluster as requested;
     ``current`` is the driver a running cluster is on, None on create.
-    Cilium replaces flannel in place, and nothing leads back.
+    Cilium and flannel replace each other in place.
 
     ``stored_label`` is the label the request did not choose: the one a
     running cluster carries already, on create the template's own. A value
@@ -273,11 +273,11 @@ def validate_cluster_network_driver(cluster_template, labels, current=None,
             label)
     driver = k8s_tdef.network_driver(labels, cluster_template)
 
-    if current and current != driver and (
-            (current, driver) != ('flannel', 'cilium')):
+    if current and current != driver and not (
+            {current, driver} <= set(k8s_tdef.LABEL_NETWORK_DRIVERS)):
         raise exception.InvalidParameterValue(_(
             "A cluster cannot move from network driver '%(current)s' to "
-            "'%(driver)s': only flannel to cilium is supported.") % {
+            "'%(driver)s': only flannel and cilium replace each other.") % {
                 'current': current, 'driver': driver})
 
     if driver != 'cilium':
@@ -285,8 +285,7 @@ def validate_cluster_network_driver(cluster_template, labels, current=None,
     template_labels = cluster_template.labels or {}
     kube_tag = labels.get('kube_tag') or template_labels.get('kube_tag')
     minor = k8s_tdef.kube_minor(kube_tag)
-    # A version that cannot be read is refused as well: the nodes refuse
-    # it, and nothing leads back to flannel by then.
+    # A version that cannot be read is refused as well: the nodes refuse it.
     if minor is None or minor < k8s_tdef.CILIUM_MIN_KUBE_MINOR:
         raise exception.InvalidParameterValue(_(
             "Network driver cilium needs Kubernetes 1.%(minor)s or newer, "

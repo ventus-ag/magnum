@@ -1327,15 +1327,24 @@ class TestMemberOwnedParams(base.TestCase):
                                        params, 'pool-stack', target)
         self.assertEqual('--explicit', params['kubelet_options'])
 
-    def _cni_carry(self, members, labels, target=None, params=None):
+    def _cni_carry(self, members, labels, target=None, params=None,
+                   generation=False):
         """network_driver a parent update of a flannel-template cluster gets.
 
         ``members`` maps each master member, first to last, to the driver its
-        stack holds; None stands for members that cannot be read.
+        stack holds, or to a (driver, generation) pair; None stands for
+        members that cannot be read. With ``generation`` the stack declares
+        the generation too, and the (driver, generation) pair is returned.
         """
         driver = DummyKubernetesDriver()
         driver.definition.label_derived_params.return_value = frozenset(
-            ('network_driver',))
+            ('network_driver', 'network_driver_generation'))
+
+        def member_params(value):
+            if isinstance(value, tuple):
+                return {'network_driver': value[0],
+                        'network_driver_generation': value[1]}
+            return {'network_driver': value}
         master = mock.MagicMock(role='master', stack_id='cluster-stack',
                                 is_default=True)
         cluster = self._cluster(master)
@@ -1350,12 +1359,17 @@ class TestMemberOwnedParams(base.TestCase):
                 return_value=list(members))
             osc.heat.return_value.stacks.get.side_effect = (
                 lambda sid, **kw: mock.MagicMock(
-                    parameters={'network_driver': members[sid]}))
+                    parameters=member_params(members[sid])))
         if target is None:
             target = {'network_driver': 'flannel', 'number_of_minions': 2}
+            if generation:
+                target['network_driver_generation'] = '0'
         params = dict(params or {}, number_of_minions=3)
         driver._preserve_member_params(mock.sentinel.ctx, osc, cluster,
                                        params, 'cluster-stack', target)
+        if generation:
+            return (params.get('network_driver'),
+                    params.get('network_driver_generation'))
         return params.get('network_driver')
 
     def test_preserve_member_params_keeps_cilium_once_a_master_holds_it(self):
@@ -1366,6 +1380,28 @@ class TestMemberOwnedParams(base.TestCase):
         self.assertEqual('cilium', self._cni_carry(
             members, {'network_driver': 'cilium'}))
         self.assertEqual('cilium', self._cni_carry(members, {}))
+
+    def test_preserve_member_params_follows_the_newest_switch(self):
+        # A return to flannel reached master-2 only: master-0 rolls last.
+        members = {'master-0': ('cilium', '0'), 'master-1': ('cilium', '0'),
+                   'master-2': ('flannel', '1700000000')}
+        self.assertEqual(('flannel', '1700000000'), self._cni_carry(
+            members, {'network_driver': 'flannel',
+                      'network_driver_generation': '1700000000'},
+            generation=True))
+        # And the switch after it, onto Cilium again.
+        members['master-1'] = ('cilium', '1800000000')
+        self.assertEqual(('cilium', '1800000000'), self._cni_carry(
+            members, {}, generation=True))
+
+    def test_preserve_member_params_takes_the_generation_of_the_record(self):
+        labels = {'network_driver': 'flannel',
+                  'network_driver_generation': '1700000000'}
+        self.assertEqual(('flannel', '1700000000'), self._cni_carry(
+            None, labels, generation=True))
+        # A stack that cannot be read is not given a generation it may lack.
+        self.assertEqual(('flannel', None), self._cni_carry(
+            None, labels, target={}, generation=True))
 
     def test_preserve_member_params_never_starts_a_cni_switch(self):
         # The label reached no node: a resize is not what moves the cluster.
@@ -3052,6 +3088,44 @@ class TestNetworkDriverParams(base.TestCase):
                          k8s_tdef.pods_network_cidr(labels, 'calico'))
         self.assertIsNone(k8s_tdef.pods_network_cidr(labels, 'docker'))
 
+    @mock.patch('time.time', return_value=1700000000.5)
+    def test_a_driver_change_is_stamped_newer(self, _):
+        template = mock.MagicMock(network_driver='flannel')
+        labels = {'network_driver': 'flannel'}
+        k8s_tdef.stamp_network_driver_change(
+            {'network_driver': 'cilium'}, template, labels, template)
+        self.assertEqual('1700000000', labels['network_driver_generation'])
+
+        # Newer than the last stamp even with the clock behind it.
+        labels = {}
+        k8s_tdef.stamp_network_driver_change(
+            {'network_driver': 'cilium',
+             'network_driver_generation': '1800000000'},
+            template, labels, template)
+        self.assertEqual('1800000001', labels['network_driver_generation'])
+
+        # A template that moves the cluster stamps it as well.
+        labels = {}
+        k8s_tdef.stamp_network_driver_change(
+            {}, template, labels, mock.MagicMock(network_driver='cilium'))
+        self.assertEqual('1700000000', labels['network_driver_generation'])
+
+    def test_a_change_that_keeps_the_driver_is_not_stamped(self):
+        template = mock.MagicMock(network_driver='flannel')
+        labels = {'network_driver': 'cilium',
+                  'network_driver_generation': '5'}
+        k8s_tdef.stamp_network_driver_change(
+            {'network_driver': 'cilium', 'network_driver_generation': '5'},
+            template, labels, template)
+        self.assertEqual('5', labels['network_driver_generation'])
+
+    def test_network_driver_generation(self):
+        self.assertEqual(0, k8s_tdef.network_driver_generation(None))
+        self.assertEqual(0, k8s_tdef.network_driver_generation(
+            {'network_driver_generation': 'soon'}))
+        self.assertEqual(7, k8s_tdef.network_driver_generation(
+            {'network_driver_generation': '7'}))
+
     def test_kube_minor(self):
         self.assertEqual(30, k8s_tdef.kube_minor('v1.30.10'))
         self.assertEqual(9, k8s_tdef.kube_minor('1.9.3'))
@@ -3063,6 +3137,8 @@ class TestNetworkDriverParams(base.TestCase):
         # and pushed to the workers by a label reconfigure.
         for module in (k8s_coreos_dr, k8s_ubuntu_dr):
             self.assertIn('network_driver',
+                          module.Driver()._member_owned_params())
+            self.assertIn('network_driver_generation',
                           module.Driver()._member_owned_params())
         self.assertIn('network_driver', heat_driver.CLUSTER_WIDE_NODE_PARAMS)
 
@@ -3092,6 +3168,22 @@ class TestKeepCilium(base.TestCase):
     def test_flannel_cluster_follows_its_next_template(self):
         self.assertIsNone(self._label({}, 'flannel', 'flannel'))
         self.assertIsNone(self._label({}, 'flannel', 'cilium'))
+
+    @mock.patch('time.time', return_value=1700000000)
+    def test_template_that_moves_the_cluster_stamps_the_switch(self, _):
+        cluster = mock.MagicMock(labels={})
+        cluster.cluster_template.network_driver = 'flannel'
+        labels = {}
+        heat_driver.KubernetesDriver._keep_cilium(
+            cluster, mock.MagicMock(network_driver='cilium'), labels)
+        self.assertEqual('1700000000', labels['network_driver_generation'])
+
+        # A cluster pinned to Cilium does not move.
+        cluster.cluster_template.network_driver = 'cilium'
+        labels = {}
+        heat_driver.KubernetesDriver._keep_cilium(
+            cluster, mock.MagicMock(network_driver='flannel'), labels)
+        self.assertNotIn('network_driver_generation', labels)
 
 
 class TestUpgradeLabels(base.TestCase):

@@ -336,14 +336,18 @@ class TestPatch(api_base.FunctionalTest):
         self.assertEqual(202, response.status_code)
         self.mock_cluster_update.assert_called_once()
 
-    def test_network_driver_label_does_not_lead_back_to_flannel(self):
-        response = self._patch_network_driver('flannel',
-                                              network_driver='cilium')
+    @mock.patch('time.time', return_value=1700000000)
+    def test_network_driver_label_moves_a_cluster_back_to_flannel(self, _):
+        self.mock_cluster_update.side_effect = None
 
-        self.assertEqual(400, response.status_code)
-        self.assertIn('only flannel to cilium',
-                      response.json['errors'][0]['detail'])
-        self.mock_cluster_update.assert_not_called()
+        response = self._patch_network_driver(
+            'flannel', network_driver='cilium',
+            network_driver_generation='1600000000')
+
+        self.assertEqual(202, response.status_code)
+        labels = self.mock_cluster_update.call_args[0][0].labels
+        self.assertEqual('flannel', labels['network_driver'])
+        self.assertEqual('1700000000', labels['network_driver_generation'])
 
     def test_network_driver_cilium_needs_its_kubernetes(self):
         response = self._patch_network_driver('cilium', kube_tag='v1.29.14')

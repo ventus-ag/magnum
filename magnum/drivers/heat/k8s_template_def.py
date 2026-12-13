@@ -13,6 +13,7 @@
 import base64
 import json
 import re
+import time
 
 from oslo_config import cfg
 from oslo_log import log as logging
@@ -59,6 +60,10 @@ CLEARABLE_LABEL_PARAMS = ('kubelet_options', 'kubeapi_options',
 LABEL_NETWORK_DRIVERS = ('flannel', 'cilium')
 # Oldest Kubernetes minor a maintained Cilium release supports.
 CILIUM_MIN_KUBE_MINOR = 30
+# Label stamped on every change of a cluster's network driver. master-0 moves
+# the cluster to a driver other than the one it runs only for a newer stamp:
+# a Heat replay of an older member definition carries an older one.
+NETWORK_DRIVER_GENERATION = 'network_driver_generation'
 
 
 def network_driver(labels, cluster_template):
@@ -73,6 +78,23 @@ def network_driver(labels, cluster_template):
             cluster_template.network_driver in LABEL_NETWORK_DRIVERS):
         return label
     return cluster_template.network_driver
+
+
+def network_driver_generation(labels):
+    try:
+        return int((labels or {}).get(NETWORK_DRIVER_GENERATION) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def stamp_network_driver_change(old_labels, old_template, new_labels,
+                                new_template):
+    """Give new_labels a newer generation when the driver changes."""
+    if (network_driver(old_labels, old_template) ==
+            network_driver(new_labels, new_template)):
+        return
+    new_labels[NETWORK_DRIVER_GENERATION] = str(max(
+        int(time.time()), network_driver_generation(old_labels) + 1))
 
 
 def pods_network_cidr(labels, driver):
@@ -215,7 +237,8 @@ class K8sTemplateDefinition(template_def.BaseTemplateDefinition):
 
     def label_derived_params(self):
         """Template parameters whose value comes from cluster labels."""
-        return frozenset(self.label_params) | {'kube_files', 'network_driver'}
+        return frozenset(self.label_params) | {
+            'kube_files', 'network_driver', 'network_driver_generation'}
 
     def __init__(self):
         super(K8sTemplateDefinition, self).__init__()
@@ -387,6 +410,8 @@ class K8sTemplateDefinition(template_def.BaseTemplateDefinition):
         # Cluster-wide: an extra nodegroup never picks its own.
         extra_params['network_driver'] = network_driver(cluster.labels,
                                                         cluster_template)
+        extra_params['network_driver_generation'] = str(
+            network_driver_generation(cluster.labels))
 
         cluser_ip_range = cluster.labels.get('service_cluster_ip_range')
         if cluser_ip_range:

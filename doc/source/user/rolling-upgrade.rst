@@ -115,9 +115,22 @@ objects flannel ignored.
 Cilium needs Kubernetes 1.30 or newer, named by a `kube_tag` label of the
 cluster or its template, and takes over only from flannel on its `vxlan`
 backend. A cluster on Cilium stays on it whatever flannel or Cilium template
-comes next, cannot return to flannel, is upgraded one Kubernetes minor version
-at a time, and is refused a template on any other driver. The label is a
-cluster label: a nodegroup update that changes it is refused.
+comes next, is upgraded one Kubernetes minor version at a time, and is
+refused a template on any other driver. The label is a cluster label: a
+nodegroup update that changes it is refused.
+
+Setting the label to `flannel` moves a cluster on Cilium back the same way,
+with the same interruption: the first master removes Cilium, clears what it
+left on every node (its devices, BPF programs, iptables chains and CNI
+configuration), installs flannel and restarts every pod Cilium had wired.
+Flannel enforces no NetworkPolicy: the policies stay but stop holding. A
+cluster the first master finds unfit for flannel (the chart repository
+unreachable, the registry not serving the flannel image over https) stays on
+Cilium the same way.
+
+Magnum stamps every change of driver in the `network_driver_generation`
+label. The first master takes only a newer stamp, so a Heat update that
+replays an older node definition never moves the cluster back.
 
 The masters accept VXLAN (8472/udp) from any address, as they did for flannel.
 Cilium reads the identity of a sender from that traffic, so a NetworkPolicy
@@ -135,10 +148,10 @@ unreachable, the registry not serving the Cilium agent or operator image over
 https) is left on flannel and its update still
 completes. The reason is a warning in
 `/var/lib/magnum/reconciler-last-run.json` on that master, and every later
-reconcile of it tries the move again. Once flannel is removed there is no way
-back: if no Cilium agent becomes ready within ten minutes the update fails,
-and the cluster has no pod network until the `cilium` pods in `kube-system`
-are fixed.
+reconcile of it tries the move again. Once flannel is removed, if no Cilium
+agent becomes ready within ten minutes the update fails, and the cluster has
+no pod network until the `cilium` pods in `kube-system` are fixed or the
+label is set back to `flannel`.
 
 The label selects a driver only over a template on `flannel` or `cilium`, and
 only with the values `flannel` and `cilium`. Before this release the label

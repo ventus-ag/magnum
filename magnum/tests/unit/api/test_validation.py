@@ -420,7 +420,7 @@ class TestValidation(base.BaseTestCase):
         v.validate_cluster_network_driver(template, cilium)
         v.validate_cluster_network_driver(template, cilium, 'cilium')
 
-    def test_running_cluster_moves_from_flannel_to_cilium_only(self):
+    def test_running_cluster_moves_between_flannel_and_cilium(self):
         template = self._template()
         v.validate_cluster_network_driver(
             template, {'network_driver': 'cilium'}, 'flannel')
@@ -428,11 +428,17 @@ class TestValidation(base.BaseTestCase):
         v.validate_cluster_network_driver(
             template, {'network_driver': 'cilium'}, 'cilium')
         # Back to flannel, by label or by dropping the label.
-        self._rejects_network_driver(
+        v.validate_cluster_network_driver(
             template, {'network_driver': 'flannel'}, 'cilium')
-        self._rejects_network_driver(template, {}, 'cilium')
+        v.validate_cluster_network_driver(template, {}, 'cilium')
         self._rejects_network_driver(
             template, {'network_driver': 'cilium'}, 'calico')
+
+    def test_cluster_returns_to_flannel_on_any_backend(self):
+        # The vxlan check guards the move onto Cilium only.
+        v.validate_cluster_network_driver(
+            self._template(), {'network_driver': 'flannel',
+                               'flannel_backend': 'host-gw'}, 'cilium')
 
     def test_running_cluster_never_moves_between_other_drivers(self):
         self._rejects_network_driver(self._template('flannel'), {}, 'calico')

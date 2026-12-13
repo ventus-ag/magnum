@@ -1329,8 +1329,8 @@ class HeatDriver(driver.Driver):
         """What the master member stacks hold.
 
         Returns the unmasked params of the first member, the live
-        ca_rotation_id and the network drivers found across all of them,
-        empty when not every member could be read.
+        ca_rotation_id and the (network driver, generation) pairs found
+        across all of them, empty when not every member could be read.
         """
         first, rotation_id, network_drivers = None, "", set()
         try:
@@ -1349,7 +1349,9 @@ class HeatDriver(driver.Driver):
                     if first is None:
                         first = heat_tdef.omit_masked_heat_parameters(
                             dict(parameters))
-                    network_drivers.add(parameters.get("network_driver"))
+                    network_drivers.add((
+                        parameters.get("network_driver"),
+                        k8s_tdef.network_driver_generation(parameters)))
                     rotation_id = rotation_id or (
                         heat_tdef.get_unmasked_heat_parameter(
                             parameters, "ca_rotation_id"))
@@ -1361,6 +1363,18 @@ class HeatDriver(driver.Driver):
                 exc,
             )
         return first or {}, rotation_id or "", network_drivers
+
+    @staticmethod
+    def _live_network_driver(network_drivers):
+        """The (driver, generation) of the newest switch a master holds.
+
+        Members from before the generation all carry 0: then Cilium wins,
+        the only switch there was.
+        """
+        held = [pair for pair in network_drivers if pair[0]]
+        if not held:
+            return None
+        return max(held, key=lambda pair: (pair[1], pair[0] == "cilium"))
 
     def _member_owned_params(self):
         """Params that may be newer on the member stacks than on the parent.
@@ -1403,21 +1417,23 @@ class HeatDriver(driver.Driver):
             params["ca_rotation_id"] = rotation_id
         target = target_params or {}
         known = target if declared is None else declared
-        # Cilium is one-way, so one master holding it settles the driver:
-        # the first member, read for the rest below, rolls last, and an
-        # update that failed half way leaves it on the parent's stale
-        # flannel. The record decides only when no master could be read; with
-        # masters on flannel it may hold a switch that never reached a node.
-        # A stack that could not be read is taken to declare the parameter.
+        # The newest switch that reached a master settles the driver: the
+        # first member, read for the rest below, rolls last, and an update
+        # that failed half way leaves it on the parent's stale one. The
+        # record decides only when no master could be read; a switch it
+        # holds may never have reached a node. A stack that could not be
+        # read is taken to declare the driver, never its generation.
         if not known or "network_driver" in known:
-            network_driver = None
-            if "cilium" in network_drivers:
-                network_driver = "cilium"
-            elif not network_drivers:
-                network_driver = k8s_tdef.network_driver(
-                    cluster.labels, cluster.cluster_template)
-            if network_driver:
-                params.setdefault("network_driver", network_driver)
+            live_driver = self._live_network_driver(network_drivers)
+            if live_driver is None:
+                live_driver = (
+                    k8s_tdef.network_driver(cluster.labels,
+                                            cluster.cluster_template),
+                    k8s_tdef.network_driver_generation(cluster.labels))
+            params.setdefault("network_driver", live_driver[0])
+            if "network_driver_generation" in known:
+                params.setdefault("network_driver_generation",
+                                  str(live_driver[1]))
         if target_stack_id != cluster.stack_id:
             # An extra nodegroup renders from its own labels: read its member.
             live = {}
@@ -3394,14 +3410,17 @@ class KubernetesDriver(HeatDriver):
     def _keep_cilium(cluster, cluster_template, labels):
         """Pin Cilium in the labels of a cluster upgrading off its template.
 
-        Nothing leads back to flannel, so a cluster on Cilium stays there
-        whatever driver its next template names.
+        An upgrade never takes a cluster off Cilium: only its network_driver
+        label does. A template that moves it onto Cilium stamps the switch.
         """
         if (k8s_tdef.network_driver(cluster.labels,
                                     cluster.cluster_template) == "cilium"
                 and k8s_tdef.network_driver(labels,
                                             cluster_template) != "cilium"):
             labels["network_driver"] = "cilium"
+        k8s_tdef.stamp_network_driver_change(
+            cluster.labels, cluster.cluster_template, labels,
+            cluster_template)
 
     def _worker_image_nodegroup(self, cluster, nodegroup):
         """Worker nodegroup whose servers the upgraded stack holds, or None."""
