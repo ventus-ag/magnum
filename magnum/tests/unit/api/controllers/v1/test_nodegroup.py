@@ -24,6 +24,7 @@ from magnum.common import exception
 from magnum.conductor import api as rpcapi
 import magnum.conf
 from magnum import objects
+from magnum.objects import fields
 from magnum.tests import base
 from magnum.tests.unit.api import base as api_base
 from magnum.tests.unit.api import utils as apiutils
@@ -687,6 +688,20 @@ class TestPatch(NodeGroupControllerTest):
         return_updated_at = timeutils.parse_isotime(
             response['updated_at']).replace(tzinfo=None)
         self.assertEqual(test_time, return_updated_at)
+
+    @mock.patch.object(rpcapi.API, 'cluster_resize_async')
+    def test_node_count_of_an_updating_cluster_is_refused(self, mock_resize):
+        self.cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+        self.cluster.save()
+        # A floor above the node count resizes the group.
+        response = self.patch_json(self.url + self.nodegroup.uuid,
+                                   [{'path': '/min_node_count', 'value': 3,
+                                     'op': 'replace'}],
+                                   expect_errors=True)
+        self.assertEqual(400, response.status_code)
+        self.assertIn('UPDATE_IN_PROGRESS',
+                      response.json['errors'][0]['detail'])
+        mock_resize.assert_not_called()
 
     def test_replace_node_count_failed(self):
         response = self.patch_json(self.url + self.nodegroup.name,

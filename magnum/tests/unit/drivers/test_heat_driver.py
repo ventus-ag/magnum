@@ -992,6 +992,25 @@ class TestHeatDriverResizeFlags(base.TestCase):
                          update_kwargs['parameters'])
 
     @patch('magnum.drivers.heat.driver.clients.OpenStackClients')
+    def test_resize_stack_waits_for_a_running_update(self, mock_osc_cls):
+        driver = DummyKubernetesDriver()
+        osc = mock.MagicMock()
+        mock_osc_cls.return_value = osc
+        osc.heat.return_value.stacks.get.return_value = mock.MagicMock(
+            stack_status='UPDATE_IN_PROGRESS',
+            parameters={'number_of_minions': 2})
+        cluster = mock.MagicMock(uuid='cluster-uuid', nodegroups=[])
+        nodegroup = mock.MagicMock(stack_id='worker-stack-id', role='worker',
+                                   node_count=1, is_default=True)
+        nodegroup.name = 'default-worker'
+
+        self.assertRaises(exception.OperationInProgress,
+                          driver._resize_stack, mock.sentinel.ctx, cluster,
+                          None, 1, ['server-id'], nodegroup=nodegroup)
+
+        osc.heat.return_value.stacks.update.assert_not_called()
+
+    @patch('magnum.drivers.heat.driver.clients.OpenStackClients')
     def test_resize_stack_preserves_in_flight_ca_rotation_id(self,
                                                              mock_osc_cls):
         # A rotation writes its token to the MEMBER stacks only. Clearing it

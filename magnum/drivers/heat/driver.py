@@ -2698,6 +2698,13 @@ class HeatDriver(driver.Driver):
             # If we can't get current count, assume it's the same as target
             current_node_count = nodegroup.node_count
         if stack is not None:
+            if str(stack.stack_status).endswith("IN_PROGRESS"):
+                # Heat would cancel the running update for this one. The
+                # cluster status can lag the stack: an auto-healer repair
+                # updates it through Heat.
+                raise exception.OperationInProgress(
+                    "the stack of nodegroup %s is still updating. Wait for "
+                    "it to end before resizing" % nodegroup.name)
             self._refuse_unfinished_image_roll(osc, stack)
 
         # Prevent scale-down operations for master nodes

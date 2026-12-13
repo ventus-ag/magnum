@@ -51,6 +51,8 @@ class ClusterStatus(fields.Enum):
                     RESTORE_COMPLETE, ROLLBACK_COMPLETE, SNAPSHOT_COMPLETE,
                     CHECK_COMPLETE, ADOPT_COMPLETE, UPDATE_FAILED,
                     ROLLBACK_FAILED)
+    # Heat would cancel the running update for the resize.
+    RESIZE_FROM = UPGRADE_FROM
 
     def __init__(self):
         super(ClusterStatus, self).__init__(valid_values=ClusterStatus.ALL)

@@ -364,29 +364,10 @@ class Handler(object):
         LOG.debug('cluster_conductor cluster_resize')
 
         osc = clients.OpenStackClients(context)
-        # NOTE(flwang): One of important user cases of /resize API is
-        # supporting the auto scaling action triggered by Kubernetes Cluster
-        # Autoscaler, so there are 2 cases may happen:
-        # 1. API could be triggered very offen
-        # 2. Scale up or down may fail and we would like to offer the ability
-        #    that recover the cluster to allow it being resized when last
-        #    update failed.
-        allow_update_status = (
-            fields.ClusterStatus.CREATE_COMPLETE,
-            fields.ClusterStatus.UPDATE_COMPLETE,
-            fields.ClusterStatus.RESUME_COMPLETE,
-            fields.ClusterStatus.RESTORE_COMPLETE,
-            fields.ClusterStatus.ROLLBACK_COMPLETE,
-            fields.ClusterStatus.SNAPSHOT_COMPLETE,
-            fields.ClusterStatus.CHECK_COMPLETE,
-            fields.ClusterStatus.ADOPT_COMPLETE,
-            fields.ClusterStatus.UPDATE_FAILED,
-            fields.ClusterStatus.UPDATE_IN_PROGRESS,
-            # Allow recovery from a failed rollback (e.g. a migration update
-            # that aborted then could not roll back) by retrying the resize.
-            fields.ClusterStatus.ROLLBACK_FAILED,
-        )
-        if cluster.status not in allow_update_status:
+        # The cluster-autoscaler resizes without looking at the cluster
+        # status: a resize let in mid-update cancels that update (an upgrade,
+        # a CA rotation). It is told to come back.
+        if cluster.status not in fields.ClusterStatus.RESIZE_FROM:
             conductor_utils.notify_about_cluster_operation(
                 context, taxonomy.ACTION_UPDATE, taxonomy.OUTCOME_FAILURE,
                 cluster)

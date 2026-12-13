@@ -14,6 +14,7 @@
 
 from unittest import mock
 
+from magnum.common import exception
 from magnum.conductor.handlers import cluster_conductor
 from magnum.conductor import utils as conductor_utils
 from magnum import objects
@@ -108,3 +109,16 @@ class TestUpdateClaim(db_base.DbTestCase):
         cluster, ngs = self._stored()
         self.assertEqual((IN_PROGRESS, None), cluster)
         self.assertEqual((IN_PROGRESS, None), ngs[ng.name])
+
+    def test_resize_of_an_updating_cluster_is_refused(self):
+        # The cluster-autoscaler resizes whatever the status: the running
+        # update must not be cancelled for it.
+        self.cluster.status = IN_PROGRESS
+        self.cluster.save()
+        ng = self.cluster.default_ng_worker
+        self.before = self._stored()
+        self.assertRaises(exception.NotSupported,
+                          self.handler.cluster_resize, self.context,
+                          self.cluster, ng.node_count - 1, ['server-id'], ng)
+        self.driver.resize_cluster.assert_not_called()
+        self.assertEqual(self.before, self._stored())

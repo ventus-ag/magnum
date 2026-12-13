@@ -36,7 +36,8 @@ class TestClusterResize(api_base.FunctionalTest):
     def setUp(self):
         super(TestClusterResize, self).setUp()
         self.cluster_obj = obj_utils.create_test_cluster(
-            self.context, name='cluster_example_A', node_count=3)
+            self.context, name='cluster_example_A', node_count=3,
+            status=fields.ClusterStatus.CREATE_COMPLETE)
         p = mock.patch.object(rpcapi.API, 'cluster_resize_async')
         self.mock_cluster_resize = p.start()
         self.mock_cluster_resize.side_effect = self._sim_rpc_cluster_resize
@@ -83,6 +84,20 @@ class TestClusterResize(api_base.FunctionalTest):
         self.assertEqual(self.cluster_obj.uuid, response['uuid'])
         self.assertEqual(self.cluster_obj.cluster_template_id,
                          response['cluster_template_id'])
+
+    def test_resize_of_an_updating_cluster_is_refused(self):
+        # The cluster-autoscaler resizes whatever the status: Heat would
+        # cancel the running update for it.
+        self.cluster_obj.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+        self.cluster_obj.save()
+        response = self.post_json('/clusters/%s/actions/resize' %
+                                  self.cluster_obj.uuid,
+                                  {"node_count": 2},
+                                  headers=HEADERS, expect_errors=True)
+        self.assertEqual(400, response.status_code)
+        self.assertIn('UPDATE_IN_PROGRESS',
+                      response.json['errors'][0]['detail'])
+        self.mock_cluster_resize.assert_not_called()
 
     def test_resize_with_master_nodegroup(self):
         new_node_count = 6

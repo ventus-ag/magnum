@@ -202,6 +202,7 @@ class ActionsController(base.Controller):
                                         'cluster:resize_all_projects')
         policy.enforce(context, 'cluster:resize', cluster,
                        action='cluster:resize')
+        api_utils.validate_resize_start(cluster)
 
         if (cluster_resize_req.nodegroup == wtypes.Unset or
                 not cluster_resize_req.nodegroup):

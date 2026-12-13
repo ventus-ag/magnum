@@ -573,6 +573,7 @@ class NodeGroupController(base.Controller):
                 "image_id cannot be updated together with labels, flavor_id "
                 "or a node count change; update them in separate requests")
         if needs_resize:
+            api_utils.validate_resize_start(cluster)
             pecan.request.rpcapi.cluster_resize_async(
                 cluster, nodegroup.node_count, None, nodegroup)
         else:
