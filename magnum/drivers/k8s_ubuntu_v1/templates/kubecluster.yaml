@@ -33,6 +33,15 @@ conditions:
           - get_param: is_cluster_stack
           - true
 
+  cilium_cluster_resources:
+    and:
+      - equals:
+          - get_param: network_driver
+          - "cilium"
+      - equals:
+          - get_param: is_cluster_stack
+          - true
+
   is_master:
     and:
       - equals:
@@ -218,6 +227,13 @@ parameters:
     type: string
     description: network driver to use for instantiating container networks
     default: flannel
+
+  network_driver_generation:
+    type: string
+    description: >
+      when the network driver last changed; master-0 switches the cluster to
+      another driver only for a newer one
+    default: "0"
 
   flannel_network_cidr:
     type: string
@@ -870,6 +886,27 @@ resources:
       port_range_max: 65535
       security_group: { get_resource: secgroup_kube_minion }
       remote_group: { get_resource: secgroup_kube_minion }
+  # Cilium node health probes reaching the masters. Their own resources:
+  # editing the master group's inline rules would rewrite them on every
+  # cluster.
+  secgroup_rule_cilium_health_kube_master:
+    condition: cilium_cluster_resources
+    type: OS::Neutron::SecurityGroupRule
+    properties:
+      protocol: tcp
+      port_range_min: 4240
+      port_range_max: 4240
+      security_group: { get_resource: secgroup_kube_master }
+      remote_group: { get_resource: secgroup_kube_minion }
+  secgroup_rule_cilium_health_kube_master_peers:
+    condition: cilium_cluster_resources
+    type: OS::Neutron::SecurityGroupRule
+    properties:
+      protocol: tcp
+      port_range_min: 4240
+      port_range_max: 4240
+      security_group: { get_resource: secgroup_kube_master }
+      remote_group: { get_resource: secgroup_kube_master }
   # allow traffic between PODs for ML2/OVN
   # secgroup_rule_tcp_kube_minion_pods_cidr:
   #   condition: create_cluster_resources
@@ -991,6 +1028,7 @@ resources:
           docker_volume_type: { get_param: docker_volume_type }
           docker_storage_driver: { get_param: docker_storage_driver }
           network_driver: { get_param: network_driver }
+          network_driver_generation: { get_param: network_driver_generation }
           flannel_network_cidr: { get_param: flannel_network_cidr }
           flannel_backend: { get_param: flannel_backend }
           portal_network_cidr: { get_param: portal_network_cidr }

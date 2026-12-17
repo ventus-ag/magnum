@@ -11,6 +11,7 @@
 # under the License.
 
 import abc
+import base64
 import collections
 import copy
 import hashlib
@@ -19,6 +20,7 @@ from pbr.version import SemanticVersion as SV
 import six
 import json
 import datetime
+import eventlet
 import yaml
 
 from string import ascii_letters
@@ -27,9 +29,14 @@ from string import digits
 from oslo_config import cfg
 from oslo_log import log as logging
 from oslo_utils import importutils
+from oslo_utils import timeutils
+from oslo_utils import uuidutils
 
+from glanceclient import exc as glance_exc
 from heatclient.common import template_utils
 from heatclient import exc as heatexc
+from novaclient import api_versions as nova_api_versions
+from novaclient import exceptions as nova_exc
 
 from magnum.common import clients
 from magnum.common import context as mag_ctx
@@ -44,6 +51,7 @@ from magnum.conductor.handlers.common import trust_manager
 from magnum.conductor import utils as conductor_utils
 from magnum.drivers.common import driver
 from magnum.drivers.common import k8s_monitor
+from magnum.drivers.heat import k8s_template_def as k8s_tdef
 from magnum.drivers.heat import template_def as heat_tdef
 from magnum.i18n import _
 from magnum.objects import fields
@@ -57,13 +65,38 @@ RECONFIGURE_SKIP_PARAMS = frozenset((
     "etcd_volume_size", "flannel_network_cidr", "flannel_backend",
     "container_runtime", "availability_zone",
 ))
-# Node-level switches that apply to every worker pool, not just the default
-# nodegroup (zincati runs on every node).
-CLUSTER_WIDE_NODE_PARAMS = frozenset(("os_autoupgrade_enabled",))
+# Node-level switches that reach every worker pool, not just the default
+# nodegroup (the reconciler acts on os_autoupgrade_enabled on masters only).
+CLUSTER_WIDE_NODE_PARAMS = frozenset((
+    "os_autoupgrade_enabled", "network_driver",
+))
 # Converged per nodegroup by _sync_nodegroup_params, never carried across.
 NODEGROUP_SCOPED_PARAMS = frozenset((
     "node_labels", "node_taints", "master_lb_allowed_cidrs",
 ))
+# First Nova microversion that returns a server's user data.
+USER_DATA_MICROVERSION = "2.3"
+# Servers of a pool read at once: the read sits inside an API request.
+NOVA_READ_CONCURRENCY = 8
+# Seconds an image check may take: the API waits for it, half as long as
+# for an RPC answer by default.
+IMAGE_CHECK_TIMEOUT = 30
+# Servers a stack may list beyond the nodes of its pool before the list is
+# taken for someone else's: the tenant can edit its stack.
+STRAY_SERVER_ALLOWANCE = 10
+IMAGE_CHECK_FAILED = "the image check failed: %s"
+
+
+def _image_check_failure(exc):
+    """Reason of an image check that could not run, as the tenant reads it.
+
+    Only Magnum's own errors are worded for them: a client library's names
+    the endpoint it could not reach.
+    """
+    LOG.warning("Image check failed: %s", exc)
+    if isinstance(exc, exception.MagnumException):
+        return IMAGE_CHECK_FAILED % exc
+    return IMAGE_CHECK_FAILED % type(exc).__name__
 
 
 def _heat_param_equal(current, desired):
@@ -107,6 +140,14 @@ class HeatDriver(driver.Driver):
     Abstract class for implementing Drivers that leverage OpenStack Heat for
     orchestrating cluster lifecycle operations
     """
+
+    # Text every server's user data holds since the boot configuration last
+    # changed in a way a rebuilt server depends on. None: any age rebuilds.
+    boot_config_marker = None
+
+    # Whether Heat took an update of this operation. A failure before that
+    # is a refusal: the caller puts the records back on what the nodes run.
+    stack_update_accepted = False
 
     def _extract_template_definition_up(
         self, context, cluster, cluster_template, scale_manager=None
@@ -1285,8 +1326,13 @@ class HeatDriver(driver.Driver):
         return self._scan_master_members(osc, cluster)[1]
 
     def _scan_master_members(self, osc, cluster):
-        """(unmasked params of the first master member, live ca_rotation_id)."""
-        first = None
+        """What the master member stacks hold.
+
+        Returns the unmasked params of the first member, the live
+        ca_rotation_id and the (network driver, generation) pairs found
+        across all of them, empty when not every member could be read.
+        """
+        first, rotation_id, network_drivers = None, "", set()
         try:
             for nodegroup in cluster.nodegroups:
                 if nodegroup.role != "master" or not nodegroup.stack_id:
@@ -1303,18 +1349,32 @@ class HeatDriver(driver.Driver):
                     if first is None:
                         first = heat_tdef.omit_masked_heat_parameters(
                             dict(parameters))
-                    rotation_id = heat_tdef.get_unmasked_heat_parameter(
-                        parameters, "ca_rotation_id"
-                    )
-                    if rotation_id:
-                        return first, rotation_id
+                    network_drivers.add((
+                        parameters.get("network_driver"),
+                        k8s_tdef.network_driver_generation(parameters)))
+                    rotation_id = rotation_id or (
+                        heat_tdef.get_unmasked_heat_parameter(
+                            parameters, "ca_rotation_id"))
         except Exception as exc:
+            network_drivers = set()
             LOG.debug(
                 "Could not read the live member params of cluster %s: %s",
                 getattr(cluster, "uuid", None),
                 exc,
             )
-        return first or {}, ""
+        return first or {}, rotation_id or "", network_drivers
+
+    @staticmethod
+    def _live_network_driver(network_drivers):
+        """The (driver, generation) of the newest switch a master holds.
+
+        Members from before the generation all carry 0: then Cilium wins,
+        the only switch there was.
+        """
+        held = [pair for pair in network_drivers if pair[0]]
+        if not held:
+            return None
+        return max(held, key=lambda pair: (pair[1], pair[0] == "cilium"))
 
     def _member_owned_params(self):
         """Params that may be newer on the member stacks than on the parent.
@@ -1351,10 +1411,29 @@ class HeatDriver(driver.Driver):
         Pass it when the update pushes a template: a stack created before a
         param existed does not have it yet, but its new template does.
         """
-        live, rotation_id = self._scan_master_members(osc, cluster)
+        live, rotation_id, network_drivers = self._scan_master_members(
+            osc, cluster)
         if rotation_id:
             params["ca_rotation_id"] = rotation_id
         target = target_params or {}
+        known = target if declared is None else declared
+        # The newest switch that reached a master settles the driver: the
+        # first member, read for the rest below, rolls last, and an update
+        # that failed half way leaves it on the parent's stale one. The
+        # record decides only when no master could be read; a switch it
+        # holds may never have reached a node. A stack that could not be
+        # read is taken to declare the driver, never its generation.
+        if not known or "network_driver" in known:
+            live_driver = self._live_network_driver(network_drivers)
+            if live_driver is None:
+                live_driver = (
+                    k8s_tdef.network_driver(cluster.labels,
+                                            cluster.cluster_template),
+                    k8s_tdef.network_driver_generation(cluster.labels))
+            params.setdefault("network_driver", live_driver[0])
+            if "network_driver_generation" in known:
+                params.setdefault("network_driver_generation",
+                                  str(live_driver[1]))
         if target_stack_id != cluster.stack_id:
             # An extra nodegroup renders from its own labels: read its member.
             live = {}
@@ -1368,7 +1447,6 @@ class HeatDriver(driver.Driver):
             except Exception as exc:
                 LOG.debug("Could not read the live member params of "
                           "nodegroup stack %s: %s", target_stack_id, exc)
-        known = target if declared is None else declared
         for key in self._member_owned_params():
             if key in params or key not in known or key not in live:
                 continue
@@ -1381,7 +1459,8 @@ class HeatDriver(driver.Driver):
                 params["ca_key"] = ca_key
         return params
 
-    def _reconfigure_workers(self, osc, cluster, heat_params):
+    def _reconfigure_workers(self, osc, cluster, heat_params,
+                             removed_labels=()):
         """Push changed label-derived params to the worker members.
 
         Parameters only, and only what differs: a master-only change
@@ -1389,8 +1468,11 @@ class HeatDriver(driver.Driver):
         kube-proxy options, cloud_provider_enabled and os_autoupgrade_enabled
         still reach them. Extra pools render from their own labels and only
         take the cluster-wide node switches.
+
+        Returns, per parent stack, the params a legacy member was not given.
         """
         owned = self._member_owned_params() - {"timestamp_upgrade"}
+        held = collections.defaultdict(set)
         targets = []
         worker_ng = cluster.default_ng_worker
         if worker_ng is not None and worker_ng.stack_id:
@@ -1399,7 +1481,8 @@ class HeatDriver(driver.Driver):
             if (nodegroup.is_default or nodegroup.role == "master"
                     or not nodegroup.stack_id):
                 continue
-            self._sync_cluster_wide_labels(cluster, nodegroup)
+            self._sync_cluster_wide_labels(cluster, nodegroup,
+                                           removed_labels)
             targets.append((nodegroup.stack_id, nodegroup,
                             CLUSTER_WIDE_NODE_PARAMS))
         for parent_stack_id, nodegroup, keys in targets:
@@ -1408,18 +1491,19 @@ class HeatDriver(driver.Driver):
                 current = heat_tdef.omit_masked_heat_parameters(dict(
                     osc.heat().stacks.get(
                         stack_id, resolve_outputs=False).parameters or {}))
+                changed = {
+                    key: value for key, value in heat_params.items()
+                    if key in keys and key in current
+                    and not _heat_param_equal(current[key], value)
+                }
                 if "reconciler_version" not in current:
                     # Pre-reconciler member: a parameters update would re-run
                     # its legacy bash fragments. It converges on upgrade.
                     LOG.info("Not reconfiguring legacy worker stack %s of "
                              "cluster %s; upgrade the cluster to migrate it",
                              stack_id, cluster.uuid)
+                    held[parent_stack_id].update(changed)
                     continue
-                changed = {
-                    key: value for key, value in heat_params.items()
-                    if key in keys and key in current
-                    and not _heat_param_equal(current[key], value)
-                }
                 if not changed:
                     continue
                 LOG.info("Reconfiguring cluster %s worker stack %s: %s",
@@ -1431,9 +1515,108 @@ class HeatDriver(driver.Driver):
                     timeout_mins=self._get_update_timeout(cluster),
                     disable_rollback=True,
                 )
+        return held
+
+    def _reset_removed_labels(self, template_path, params, removed_labels):
+        """Give a label this update removed the template default, as a create
+        would. A label never set keeps what the nodes have: defaults change
+        between releases and must not flip a running cluster."""
+        keys = [key for key in removed_labels
+                if params.get(key) is None
+                and key in self._member_owned_params()]
+        if not keys:
+            return
+        _, template = template_utils.get_template_contents(
+            template_path, fetch_child=False)
+        declared = template.get("parameters") or {}
+        for key in keys:
+            default = (declared.get(key) or {}).get("default")
+            if default is not None:
+                params[key] = default
 
     @staticmethod
-    def _sync_cluster_wide_labels(cluster, nodegroup):
+    def _sync_parent_params(stack_id, params):
+        """Store in a parent stack's environment what its members were given.
+
+        Every update of the parent re-renders its members from it, the
+        auto-healer's too (mark unhealthy + PATCH, never through magnum): a
+        parent left on the old values reverts the labels on the nodes. A Heat
+        update of the parent would roll the masters; the stored environment
+        changes nothing on a node.
+        """
+        if not stack_id or not params:
+            return
+        conn_url = cfg.CONF.cluster_heat.heat_db_connection
+        if not conn_url:
+            LOG.warning("Stack %s keeps its old %s: without [cluster_heat] "
+                        "heat_db_connection its next update, the "
+                        "auto-healer's included, reverts them on the nodes",
+                        stack_id, sorted(params))
+            return
+        engine = None
+        try:
+            import sqlalchemy
+
+            engine = sqlalchemy.create_engine(conn_url)
+            with engine.begin() as conn:
+                row = conn.execute(
+                    sqlalchemy.text(
+                        "SELECT rt.id, rt.template, rt.environment "
+                        "FROM stack s "
+                        "JOIN raw_template rt ON rt.id = s.raw_template_id "
+                        "WHERE s.id = :sid AND s.deleted_at IS NULL"
+                    ),
+                    {"sid": stack_id},
+                ).fetchone()
+                if not row:
+                    return
+                template_id, template, environment = row
+                template = json.loads(template) if template else {}
+                declared = (template.get("parameters") or
+                            template.get("Parameters") or {})
+                env = json.loads(environment) if environment else {}
+                stored = env.setdefault("parameters", {})
+                hidden = set(env.get("encrypted_param_names") or ())
+                changed = []
+                for key, value in sorted(params.items()):
+                    if key not in declared or key in hidden:
+                        continue
+                    current = stored.get(
+                        key, (declared[key] or {}).get("default"))
+                    if (current is not None and
+                            _heat_param_equal(current, value)):
+                        continue
+                    stored[key] = value
+                    changed.append(key)
+                if not changed:
+                    return
+                # A stack that started an update since has a new template.
+                result = conn.execute(
+                    sqlalchemy.text(
+                        "UPDATE raw_template SET environment = :env "
+                        "WHERE id = :tid AND id = ("
+                        "SELECT raw_template_id FROM stack WHERE id = :sid "
+                        "AND status <> 'IN_PROGRESS' "
+                        "AND deleted_at IS NULL)"
+                    ),
+                    {"env": json.dumps(env), "tid": template_id,
+                     "sid": stack_id},
+                )
+            if result.rowcount:
+                LOG.info("Stored %s in the parameters of stack %s",
+                         changed, stack_id)
+            else:
+                LOG.warning("Stack %s is updating; its stored %s stay old",
+                            stack_id, changed)
+        except Exception as exc:
+            LOG.warning("Could not store the reconfigured parameters of "
+                        "stack %s: %s", stack_id, exc)
+        finally:
+            if engine is not None:
+                engine.dispose()
+
+    @staticmethod
+    def _sync_cluster_wide_labels(cluster, nodegroup, removed_labels=()):
         """Copy the cluster-wide node switches onto an extra pool's labels so
         a later upgrade of that pool (rendered from its labels) keeps them."""
         cluster_labels = cluster.labels or {}
@@ -1441,6 +1624,8 @@ class HeatDriver(driver.Driver):
         for key in CLUSTER_WIDE_NODE_PARAMS:
             if key in cluster_labels:
                 labels[key] = cluster_labels[key]
+            elif key in removed_labels:
+                labels.pop(key, None)
         if labels != (nodegroup.labels or {}):
             nodegroup.labels = labels
             nodegroup.save()
@@ -1732,19 +1917,29 @@ class HeatDriver(driver.Driver):
     def delete_federation(self, context, federation):
         return NotImplementedError("Must implement 'delete_federation'")
 
-    def update_nodegroup(self, context, cluster, nodegroup):
-        # min/max node count changes only need the DB save. The labels may
-        # additionally carry per-nodegroup node metadata
-        # (node_labels/node_taints), and flavor_id may have changed to trigger
-        # an in-place Nova resize of the pool — both must reach the
-        # nodegroup's heat-params (the reconciler converges metadata; Heat
-        # resizes each server on the flavor delta).
+    def update_nodegroup(self, context, cluster, nodegroup,
+                         resume_image=False):
+        # min/max node count changes only need the DB save; node metadata
+        # labels, the flavor and the worker image must reach the stack.
+        if not nodegroup.stack_id:
+            nodegroup.save()
+            return
+        # What the stack takes is recorded once Heat took it: a record ahead
+        # of the stack would reach it, unchecked, with a later update.
+        held = {field: getattr(nodegroup, field)
+                for field in ("image_id", "flavor_id", "labels")
+                if field in nodegroup.obj_what_changed()}
+        if held:
+            nodegroup.obj_reset_changes(list(held))
         nodegroup.save()
-        if nodegroup.stack_id:
-            self._sync_nodegroup_params(context, cluster, nodegroup)
+        self._sync_nodegroup_params(context, cluster, nodegroup, resume_image)
+        for field, value in held.items():
+            setattr(nodegroup, field, value)
+        nodegroup.save()
 
-    def _sync_nodegroup_params(self, context, cluster, nodegroup):
-        """Converge the stack's node_labels/node_taints and flavor params.
+    def _sync_nodegroup_params(self, context, cluster, nodegroup,
+                               resume_image=False):
+        """Converge the stack's node metadata, flavor and worker image.
 
         Deliberately state-driven (desired values vs live stack parameters)
         instead of relying on OVO changed-field tracking across the RPC
@@ -1752,6 +1947,9 @@ class HeatDriver(driver.Driver):
         in the DB. The stack read also makes this idempotent and
         drift-healing; a min/max-only patch reads the stack and returns
         without an update.
+
+        ``resume_image`` takes up again an image change that failed part way;
+        any other change is refused until that one is finished or taken back.
 
         The update itself mirrors _resize_stack: parameters-only with
         ``existing: True`` so every unrelated parameter is preserved and only
@@ -1807,18 +2005,43 @@ class HeatDriver(driver.Driver):
                         else 'minion_flavor')
         if nodegroup.flavor_id and flavor_param in stack_params:
             desired[flavor_param] = str(nodegroup.flavor_id)
-        if not desired:
+        # A worker image delta rebuilds every server of the pool in place.
+        reimaged = self._image_change(osc, nodegroup, stack_params)
+        if reimaged and str(stack.stack_status).endswith('IN_PROGRESS'):
+            # Heat would cancel the running update, mid-rebuild.
+            raise exception.OperationInProgress(
+                "the stack of nodegroup %s is still updating. Wait for it "
+                "to end before changing the image" % nodegroup.name)
+        # A roll that failed half way left the stack on the image already,
+        # so no delta would take it up again: only being asked does.
+        resumed = (resume_image and not reimaged
+                   and nodegroup.role != 'master'
+                   and 'minion_image' in stack_params
+                   and str(stack.stack_status).endswith('FAILED'))
+        if reimaged or resumed:
+            blocker = self._reimage_blocker(context, osc, nodegroup,
+                                            stack_params['minion_image'])
+            if blocker:
+                raise exception.InvalidParameterValue(
+                    "cannot change the image of nodegroup %s: %s"
+                    % (nodegroup.name, blocker))
+        if reimaged:
+            desired['minion_image'] = str(nodegroup.image_id)
+        if not desired and not resumed:
             return
         current = {p: str(stack_params.get(p) or '') for p in desired}
-        if current == desired:
+        if current == desired and not resumed:
             return
-        if (desired.get(flavor_param)
-                and current.get(flavor_param) != desired[flavor_param]
+        if not (reimaged or resumed):
+            self._refuse_unfinished_image_roll(osc, stack)
+        resized = (desired.get(flavor_param)
+                   and current.get(flavor_param) != desired[flavor_param])
+        if ((resized or reimaged or resumed)
                 and 'update_max_batch_size' in stack_params):
             # A flavor delta reboots every node in the group (in-place Nova
-            # resize). The stack may still carry a batch size >1 from a prior
-            # upgrade; pin to 1 so members roll serially — a parallel master
-            # reboot would drop etcd quorum.
+            # resize) and an image delta rebuilds it. The stack may still
+            # carry a batch size >1 from a prior upgrade; pin to 1 so members
+            # roll serially — a parallel master reboot would drop etcd quorum.
             desired['update_max_batch_size'] = '1'
         self._preserve_member_params(context, osc, cluster, desired,
                                      nodegroup.stack_id, stack_params)
@@ -1834,6 +2057,210 @@ class HeatDriver(driver.Driver):
             "Updating nodegroup %s stack %s params: %s",
             nodegroup.uuid, nodegroup.stack_id, desired)
         osc.heat().stacks.update(nodegroup.stack_id, **fields)
+
+    def _glance_image(self, osc, image_ref):
+        images = osc.glance().images
+        if uuidutils.is_uuid_like(image_ref):
+            return images.get(image_ref)
+        matches = list(images.list(filters={"name": image_ref}))
+        if not matches:
+            # Glance lists a hidden image only when asked for it.
+            matches = list(images.list(
+                filters={"name": image_ref, "os_hidden": "true"}))
+        if not matches:
+            raise exception.ImageNotFound(image_id=image_ref)
+        if len(matches) > 1:
+            raise exception.InvalidParameterValue(
+                "%d images are named %s" % (len(matches), image_ref))
+        return matches[0]
+
+    def _same_image(self, osc, image_ref, other_ref):
+        """Whether two references, by name or by id, are one Glance image.
+
+        Heat compares the images of a server by id, so moving a pool between
+        two references to one image rebuilds nothing.
+        """
+        if str(image_ref) == str(other_ref):
+            return True
+        try:
+            return (self._glance_image(osc, image_ref)["id"] ==
+                    self._glance_image(osc, other_ref)["id"])
+        except Exception:
+            return False
+
+    def _image_disk_bus(self, osc, image_ref):
+        return self._glance_image(osc, image_ref).get("hw_disk_bus") or "virtio"
+
+    def _pool_disk_bus(self, osc, image_ref):
+        """Disk bus the servers of a pool were built with.
+
+        An image deleted since counts as virtio: other buses exist only
+        where an operator uploaded an image for them.
+        """
+        try:
+            return self._image_disk_bus(osc, image_ref)
+        except (exception.ImageNotFound, glance_exc.HTTPNotFound):
+            return "virtio"
+
+    def _worker_server_ids(self, osc, nodegroup):
+        group = osc.heat().resources.get(nodegroup.stack_id, "kube_minions")
+        group_stack_id = getattr(group, "physical_resource_id", None)
+        if not group_stack_id:
+            return []
+        return [
+            resource.physical_resource_id
+            for resource in osc.heat().resources.list(
+                group_stack_id, nested_depth=1)
+            if resource.resource_name == "kube-minion"
+            and resource.resource_type == "OS::Nova::Server"
+            and resource.physical_resource_id
+        ]
+
+    def _stale_boot_config_servers(self, context, osc, nodegroup):
+        """Names of the pool's servers that would not survive a rebuild.
+
+        A rebuilt server boots with the user data it was created with: Heat
+        passes none and Nova keeps the original. A server older than the
+        driver's boot_config_marker carries a heat-container-agent unit that
+        cannot start on current images, so it would never report back and
+        the stack would hang until its timeout.
+        """
+        marker = self._get_driver_for_nodegroup(
+            context, nodegroup).boot_config_marker
+        if not (marker and
+                cfg.CONF.cluster_heat.verify_boot_config_before_rebuild):
+            return []
+        nova = clients.OpenStackClients(mag_ctx.make_admin_context()).nova()
+        nova.api_version = nova_api_versions.APIVersion(
+            USER_DATA_MICROVERSION)
+
+        def read(server_id):
+            # Returned, not raised: eventlet prints what a green thread
+            # dies of.
+            try:
+                server = nova.servers.get(server_id)
+            except nova_exc.NotFound:
+                return None
+            except Exception as exc:
+                return exc
+            # The admin client reads any server and the tenant can edit
+            # its stack: another project's server is not told from a
+            # missing one.
+            if getattr(server, "tenant_id", None) != nodegroup.project_id:
+                return None
+            return server
+
+        server_ids = self._worker_server_ids(osc, nodegroup)
+        if len(server_ids) > nodegroup.node_count + STRAY_SERVER_ALLOWANCE:
+            raise exception.MagnumException(
+                "the stack lists %d servers for the %d nodes of the "
+                "nodegroup" % (len(server_ids), nodegroup.node_count))
+        servers = []
+        for server in eventlet.GreenPool(NOVA_READ_CONCURRENCY).imap(
+                read, server_ids):
+            if isinstance(server, Exception):
+                raise server
+            if server is not None:
+                servers.append(server)
+        if server_ids and not servers:
+            # One server gone is a server Heat replaces; all of them gone
+            # is a reader that is not shown the pool.
+            raise exception.MagnumException(
+                "Nova returned none of the %d servers of the nodegroup"
+                % len(server_ids))
+        stale = []
+        for server in servers:
+            encoded = getattr(server, "OS-EXT-SRV-ATTR:user_data", None)
+            if not encoded:
+                LOG.warning("Nova returned no user data for server %s: it "
+                            "counts as predating the current boot "
+                            "configuration", server.name)
+            try:
+                user_data = base64.b64decode(encoded or "").decode(
+                    "utf-8", "replace")
+            except (ValueError, TypeError):
+                user_data = ""
+            if marker not in user_data:
+                stale.append(server.name)
+        return stale
+
+    def _minion_template_holds_on_image(self, osc, stack_id):
+        """Whether the stored worker template waits on a re-imaged node.
+
+        A parameters-only update renders members from the stored template.
+        Without the server_image deployment input Heat counts a member done
+        as soon as Nova reports the rebuild, long before the node is back.
+        """
+        try:
+            template = osc.heat().stacks.template(stack_id)
+            child = template["resources"]["kube_minions"]["properties"][
+                "resource_def"]["type"]
+            member = yaml.safe_load(osc.heat().stacks.files(stack_id)[child])
+            return "server_image" in member["resources"][
+                "node_config_deployment"]["properties"]["input_values"]
+        except (KeyError, TypeError, AttributeError, yaml.YAMLError):
+            return False
+
+    def _image_change(self, osc, nodegroup, stack_params):
+        """Whether a worker pool is asked for another image than it runs."""
+        return bool(
+            nodegroup.role != 'master' and nodegroup.image_id
+            and 'minion_image' in stack_params
+            and not self._same_image(osc, nodegroup.image_id,
+                                     stack_params['minion_image']))
+
+    def nodegroup_image_blocker(self, context, cluster, nodegroup):
+        """Why the pool cannot move to the image it is asked for, or None.
+
+        The API asks before it accepts an image change: refusing it there
+        leaves the cluster as it is, refusing it during the update fails it.
+        """
+        if not nodegroup.stack_id:
+            return None
+        try:
+            osc = self._get_cluster_osc(context, cluster,
+                                        allow_admin_fallback=False)
+            stack_params = osc.heat().stacks.get(
+                nodegroup.stack_id).parameters or {}
+        except Exception as exc:
+            return _image_check_failure(exc)
+        if not self._image_change(osc, nodegroup, stack_params):
+            return None
+        return self._reimage_blocker(context, osc, nodegroup,
+                                     stack_params['minion_image'])
+
+    def _reimage_blocker(self, context, osc, nodegroup, current_image):
+        """Why a worker pool cannot be rebuilt onto another image, or None.
+
+        A check that could not run, or did not end in time, blocks as well:
+        a rebuild is not started on a guess.
+        """
+        try:
+            with eventlet.Timeout(IMAGE_CHECK_TIMEOUT):
+                if not self._minion_template_holds_on_image(
+                        osc, nodegroup.stack_id):
+                    return ("its stack predates rolling image changes; "
+                            "upgrade the %s once to refresh it"
+                            % ("cluster" if nodegroup.is_default
+                               else "nodegroup"))
+                bus = self._image_disk_bus(osc, nodegroup.image_id)
+                current_bus = self._pool_disk_bus(osc, current_image)
+                if bus != current_bus:
+                    # A rebuild moves the root disk to the new bus and
+                    # leaves every attached volume on the old one.
+                    return ("the image uses the %s disk bus, its servers "
+                            "run on %s; add a nodegroup with this image "
+                            "instead" % (bus, current_bus))
+                stale = self._stale_boot_config_servers(
+                    context, osc, nodegroup)
+        except (Exception, eventlet.Timeout) as exc:
+            return _image_check_failure(exc)
+        if stale:
+            return ("%d of its servers were created with a boot "
+                    "configuration that current images cannot start (%s); "
+                    "replace those nodes first"
+                    % (len(stale), ", ".join(sorted(stale))))
+        return None
 
     def delete_nodegroup(self, context, cluster, nodegroup):
         # Default nodegroups share stack_id so it will be deleted
@@ -1869,7 +2296,7 @@ class HeatDriver(driver.Driver):
     def update_cluster(self, context, cluster, scale_manager=None, rollback=False):
         self._update_stack(context, cluster, scale_manager, rollback)
 
-    def reconfigure_cluster(self, context, cluster):
+    def reconfigure_cluster(self, context, cluster, removed_labels=()):
         """Re-extract template params from cluster labels and push directly
         to each node's child stack. Used for label-only updates (enable/disable
         addons, change chart versions) without a full Kubernetes upgrade.
@@ -1891,7 +2318,9 @@ class HeatDriver(driver.Driver):
 
         # Re-extract full template definition with updated labels.
         # This picks up all label changes (addon flags, chart versions, etc.)
-        _, heat_params, _ = self._extract_template_definition(context, cluster)
+        template_path, heat_params, _ = self._extract_template_definition(
+            context, cluster)
+        self._reset_removed_labels(template_path, heat_params, removed_labels)
 
         # Filter out None values — these are params not set in cluster
         # labels/template (e.g. etcd_volume_size comes from the cluster
@@ -1969,8 +2398,22 @@ class HeatDriver(driver.Driver):
             }
             LOG.info("Reconfiguring cluster %s master stack %s", cluster.uuid, stack_id)
             osc.heat().stacks.update(stack_id, **nodegroup_fields)
+            self.stack_update_accepted = True
 
-        self._reconfigure_workers(osc, cluster, heat_params)
+        held = self._reconfigure_workers(osc, cluster, heat_params,
+                                         removed_labels)
+        owned = self._member_owned_params() - {"timestamp_upgrade"}
+        self._sync_parent_params(cluster.stack_id, {
+            key: value for key, value in heat_params.items()
+            if key in owned and key not in held.get(cluster.stack_id, ())})
+        for nodegroup in cluster.nodegroups:
+            if (nodegroup.is_default or nodegroup.role == "master"
+                    or not nodegroup.stack_id):
+                continue
+            self._sync_parent_params(nodegroup.stack_id, {
+                key: value for key, value in heat_params.items()
+                if key in CLUSTER_WIDE_NODE_PARAMS
+                and key not in held.get(nodegroup.stack_id, ())})
 
     def create_nodegroup(self, context, cluster, nodegroup):
         stack = self._create_stack(
@@ -2194,10 +2637,14 @@ class HeatDriver(driver.Driver):
         # below: cluster project scope only (see _get_cluster_osc).
         osc = self._get_cluster_osc(context, cluster, allow_admin_fallback=False)
         existing_params = {}
+        stack = None
         try:
-            existing_params = osc.heat().stacks.get(nodegroup.stack_id).parameters
+            stack = osc.heat().stacks.get(nodegroup.stack_id)
+            existing_params = stack.parameters
         except Exception:
             pass
+        if stack is not None:
+            self._refuse_unfinished_image_roll(osc, stack)
 
         nodegroups = None
         if nodegroup and not nodegroup.is_default:
@@ -2205,6 +2652,12 @@ class HeatDriver(driver.Driver):
         template_fields = self._get_stack_update_template_fields(
             context, cluster, nodegroups=nodegroups
         )
+        # Bumps timestamp_upgrade and re-renders every member: the same
+        # migration an upgrade does, or a stack still on the old child
+        # templates fails "Unknown Property ..." here.
+        template_fields["template"], _, _ = self._migration_safe_template(
+            osc, nodegroup.stack_id, template_fields["template"],
+            template_fields["files"])
 
         self._set_non_rotation_stack_flags(scale_params)
         scale_params["timestamp_upgrade"] = self._get_reconcile_timestamp()
@@ -2244,6 +2697,7 @@ class HeatDriver(driver.Driver):
     ):
         # Get current node count from Heat stack to detect scale-down operations
         target_params = {}
+        stack = None
         try:
             osc = self._get_cluster_osc(context, cluster)
             stack = osc.heat().stacks.get(nodegroup.stack_id)
@@ -2259,6 +2713,15 @@ class HeatDriver(driver.Driver):
         except Exception:
             # If we can't get current count, assume it's the same as target
             current_node_count = nodegroup.node_count
+        if stack is not None:
+            if str(stack.stack_status).endswith("IN_PROGRESS"):
+                # Heat would cancel the running update for this one. The
+                # cluster status can lag the stack: an auto-healer repair
+                # updates it through Heat.
+                raise exception.OperationInProgress(
+                    "the stack of nodegroup %s is still updating. Wait for "
+                    "it to end before resizing" % nodegroup.name)
+            self._refuse_unfinished_image_roll(osc, stack)
 
         # Prevent scale-down operations for master nodes
         if nodegroup.role == "master" and nodegroup.node_count < current_node_count:
@@ -2401,6 +2864,10 @@ class HeatDriver(driver.Driver):
                     "Could not retrieve existing cluster stack parameters: %s", str(e)
                 )
                 existing_params = {}
+            else:
+                # It holds the default workers too; a refusal skips this
+                # supplementary update like any other failure of it.
+                self._refuse_unfinished_image_roll(osc, cluster_stack)
 
             # Only change the master count.  Same rationale as
             # _resize_stack: do not alter ca_rotation_id, is_resize,
@@ -2527,6 +2994,39 @@ class KubernetesDriver(HeatDriver):
                 cluster.uuid,
                 e,
             )
+
+    def _migration_safe_template(self, osc, stack_id, template, tpl_files):
+        """Make a full-template update safe for a stack not yet migrated.
+
+        A rolling ``existing: True`` update re-renders the members outside
+        its batch with their existing definition: the old child schema and
+        parameters the new template may have dropped. Returns the template
+        to send, the live stack and its raw parameters.
+        """
+        template, aliased = (
+            self._alias_resource_group_child_templates_for_rolling_migration(
+                template, tpl_files
+            )
+        )
+        # Recover clusters already broken by a prior failed migration attempt:
+        # pin the genuine pre-migration child templates (fetched from the
+        # untouched member stacks) under their original keys so stale member
+        # definitions validate against the schema they were created with.
+        self._pin_existing_child_templates_from_members(
+            osc, stack_id, aliased, tpl_files
+        )
+        stack = osc.heat().stacks.get(stack_id)
+        # Values for params the retained members still reference but a prior
+        # failed migration already dropped from the parent: injection needs
+        # a value source or every retry fails "Property X not assigned".
+        raw_parameters = self._recover_dropped_group_param_values(
+            osc, stack_id, stack.parameters.copy()
+        )
+        # Re-declare dropped parameters so the retained members' {get_param}
+        # references resolve. RAW params (masked included) so a dropped
+        # `password` is re-declared too; existing: True keeps its real value.
+        template = self._inject_deprecated_parameters(template, raw_parameters)
+        return template, stack, raw_parameters
 
     def _get_stack_update_template_fields(self, context, cluster, nodegroups=None):
         template_path, _, env_files = self._extract_template_definition(
@@ -2906,6 +3406,282 @@ class KubernetesDriver(HeatDriver):
             )
             return None
 
+    @staticmethod
+    def _keep_cilium(cluster, cluster_template, labels):
+        """Pin Cilium in the labels of a cluster upgrading off its template.
+
+        An upgrade never takes a cluster off Cilium: only its network_driver
+        label does. A template that moves it onto Cilium stamps the switch.
+        """
+        if (k8s_tdef.network_driver(cluster.labels,
+                                    cluster.cluster_template) == "cilium"
+                and k8s_tdef.network_driver(labels,
+                                            cluster_template) != "cilium"):
+            labels["network_driver"] = "cilium"
+        k8s_tdef.stamp_network_driver_change(
+            cluster.labels, cluster.cluster_template, labels,
+            cluster_template)
+
+    def _worker_image_nodegroup(self, cluster, nodegroup):
+        """Worker nodegroup whose servers the upgraded stack holds, or None."""
+        if nodegroup.role != "master":
+            return nodegroup
+        return cluster.default_ng_worker if nodegroup.is_default else None
+
+    def _followed_template_image(self, context, cluster, nodegroup):
+        """Image of the template a nodegroup is on before an upgrade.
+
+        An extra pool that never recorded its template is taken to follow
+        the image it runs: the cluster's template may have moved on since.
+        """
+        if nodegroup.is_default:
+            return cluster.cluster_template.image_id
+        template_id = (nodegroup.labels or {}).get("cluster_template_id")
+        if not template_id:
+            return nodegroup.image_id
+        try:
+            return conductor_utils.retrieve_ct_by_name_or_uuid(
+                context, template_id).image_id
+        except Exception as exc:
+            LOG.warning("Could not resolve the current template of nodegroup "
+                        "%s: %s", nodegroup.uuid, exc)
+            return None
+
+    def _rolls_serially(self, osc, stack, heat_params):
+        """Whether an upgrade takes the nodes of a stack one at a time.
+
+        Re-imaging takes the whole node away, unlike an in-place Kubernetes
+        upgrade. An update that failed, or is still running, may have left
+        such a roll half done: the stack holds the new image already, some
+        of its members do not.
+        """
+        image = heat_params.get("minion_image")
+        if not image:
+            return False
+        if image != (stack.parameters or {}).get("minion_image"):
+            return True
+        if str(stack.stack_status).endswith("COMPLETE"):
+            return False
+        try:
+            with eventlet.Timeout(IMAGE_CHECK_TIMEOUT):
+                return any(not self._same_image(osc, image, member_image)
+                           for member_image in self._member_images(osc, stack))
+        except (Exception, eventlet.Timeout) as exc:
+            LOG.warning("Could not tell whether stack %s is half way "
+                        "through an image change, upgrading it one node at "
+                        "a time: %s", stack.id, exc)
+            return True
+
+    def _member_images(self, osc, stack):
+        """The image each worker member of a stack is defined with."""
+        heat = osc.heat()
+        group = heat.resources.get(stack.id, "kube_minions")
+        return (
+            (heat.stacks.get(member.physical_resource_id,
+                             resolve_outputs=False).parameters or {}
+             ).get("server_image")
+            for member in heat.resources.list(group.physical_resource_id))
+
+    def _refuse_unfinished_image_roll(self, osc, stack):
+        """Refuse an update of a stack that stopped part way to an image.
+
+        Whatever the update is for, Heat renders the next member from the
+        image the stack holds and rebuilds its server, unchecked: a resize
+        the autoscaler repeats would take a node per attempt. A stack that
+        cannot be read is let through, a resize being also how a failed
+        update is recovered.
+        """
+        image = (stack.parameters or {}).get("minion_image")
+        status = str(stack.stack_status)
+        if not image or status.endswith("COMPLETE"):
+            return
+        try:
+            member_images = list(self._member_images(osc, stack))
+        except Exception as exc:
+            LOG.warning("Could not tell whether stack %s is part way "
+                        "through an image change: %s", stack.id, exc)
+            return
+        # An image Glance no longer resolves counts as another one.
+        if not any(member_image
+                   and not self._same_image(osc, image, member_image)
+                   for member_image in member_images):
+            return
+        if status.endswith("IN_PROGRESS"):
+            raise exception.OperationInProgress(
+                "the worker nodes of stack %s are part way through an image "
+                "change. Wait for it to end" % stack.id)
+        raise exception.InvalidParameterValue(
+            "the worker nodes of stack %s stopped part way through an image "
+            "change. Set the image of the nodegroup again first: the same "
+            "one finishes the change, the previous one takes it back"
+            % stack.id)
+
+    def _private_api_address(self, osc, cluster):
+        """Where nodes reach the API, with or without its floating IP."""
+        try:
+            switch = osc.heat().resources.get(cluster.stack_id,
+                                              "api_address_lb_switch")
+        except heatexc.HTTPNotFound:
+            return None
+        return (switch.attributes or {}).get("private_ip")
+
+    def get_nodegroup_extra_params(self, cluster, osc):
+        network = osc.heat().resources.get(cluster.stack_id, "network")
+        secgroup = osc.heat().resources.get(cluster.stack_id,
+                                            "secgroup_kube_minion")
+        api_address = self._private_api_address(osc, cluster)
+        if not api_address:
+            for output in osc.heat().stacks.get(cluster.stack_id).outputs:
+                if output["output_key"] == "api_address":
+                    api_address = output["output_value"]
+                    break
+        return {
+            "existing_master_private_ip": api_address,
+            "existing_security_group": secgroup.attributes["id"],
+            "fixed_network": network.attributes["fixed_network"],
+            "fixed_subnet": network.attributes["fixed_subnet"],
+        }
+
+    def switch_floating_ips(self, context, cluster):
+        """Give every node of the cluster a floating IP, or take them away.
+
+        Only the environment of the stacks changes: each keeps the template
+        it runs. Without floating IPs the nodes leave through the router of
+        the cluster network, and the API answers on its private address only.
+
+        Heat hands a changed environment to every member of a stack at once,
+        whatever its batch size, so all nodes reconcile together. Masters
+        given a floating IP sign it into their certificates and restart the
+        control plane, all of them in that one pass.
+
+        Nodepools made while the API had a floating IP reach it there. Taking
+        it away now would cut them off, so they move to the private address
+        first and False is returned: the switch itself is still to be asked
+        for, once they are done.
+        """
+        osc = self._get_cluster_osc(context, cluster,
+                                    allow_admin_fallback=False)
+        heat = osc.heat()
+        pools = [heat.stacks.get(nodegroup.stack_id)
+                 for nodegroup in cluster.nodegroups
+                 if not nodegroup.is_default and nodegroup.stack_id]
+        cluster_stack = heat.stacks.get(cluster.stack_id)
+        for stack in pools + [cluster_stack]:
+            if str(stack.stack_status).endswith("IN_PROGRESS"):
+                raise exception.OperationInProgress(
+                    "stack %s is still updating. Wait for it to end before "
+                    "changing the floating IPs" % stack.id)
+            if "reconciler_version" not in (stack.parameters or {}):
+                # Its nodes would run their creation scripts again.
+                raise exception.InvalidParameterValue(
+                    "stack %s predates the node reconciler. Upgrade the "
+                    "cluster before changing its floating IPs" % stack.id)
+            self._refuse_unfinished_image_roll(osc, stack)
+
+        if not cluster.floating_ip_enabled:
+            private_api = self._private_api_address(osc, cluster)
+            if not private_api:
+                raise exception.InvalidParameterValue(
+                    "stack %s does not tell the private address of the API"
+                    % cluster.stack_id)
+            behind = [stack for stack in pools
+                      if (stack.parameters or {}).get(
+                          "existing_master_private_ip") != private_api]
+            for stack in behind:
+                self._update_stack_in_place(
+                    context, osc, cluster, stack,
+                    {"existing_master_private_ip": private_api})
+            if behind:
+                return False
+
+        env_files = []
+        heat_tdef.add_fip_env_file(env_files, cluster)
+        environment_files, files = self._get_env_files(
+            self.get_template_definition().template_path, env_files)
+        # The cluster stack last: the record follows it.
+        for stack in pools + [cluster_stack]:
+            self._update_stack_in_place(
+                context, osc, cluster, stack, {},
+                environment_files=environment_files, files=files)
+        return True
+
+    def _update_stack_in_place(self, context, osc, cluster, stack, params,
+                               **fields):
+        self._preserve_member_params(context, osc, cluster, params, stack.id,
+                                     stack.parameters)
+        self._prepare_stack_for_params_update(osc, stack.id)
+        LOG.info("Updating stack %s of cluster %s in place: params %s, "
+                 "environment %s", stack.id, cluster.uuid, params,
+                 fields.get("environment_files"))
+        osc.heat().stacks.update(
+            stack.id, existing=True, parameters=params,
+            disable_rollback=True,
+            timeout_mins=self._get_update_timeout(cluster), **fields)
+
+    def _upgrade_worker_image(self, context, osc, cluster_template,
+                              nodegroup, previous_image):
+        """Image the upgrade moves a worker pool to, or None to keep its own.
+
+        Workers are immutable: nothing updates their OS in place, so it moves
+        only when a template brings another image. Heat's default
+        image_update_policy rebuilds each server in place (same port, name
+        and volumes), and every member added later boots the same image.
+        Masters carry etcd and keep theirs.
+
+        A pool on another disk bus than the template image takes the copy
+        of that image on its own bus; without one it keeps its image (it
+        would lose its volume attach ceiling). It keeps it as well when the
+        template did not change its own, and when a rebuild would strand a
+        server.
+        """
+        new_image = cluster_template.image_id
+        if (nodegroup is None or not new_image or not previous_image
+                or self._same_image(osc, new_image, previous_image)
+                or self._same_image(osc, new_image, nodegroup.image_id)):
+            return None
+        try:
+            with eventlet.Timeout(IMAGE_CHECK_TIMEOUT):
+                bus = self._pool_disk_bus(osc, nodegroup.image_id)
+                if self._image_disk_bus(osc, new_image) != bus:
+                    new_image = self._image_on_bus(osc, new_image, bus)
+                if not new_image:
+                    reason = "its image uses another disk bus"
+                elif self._same_image(osc, new_image, nodegroup.image_id):
+                    return None
+                else:
+                    stale = self._stale_boot_config_servers(
+                        context, osc, nodegroup)
+                    reason = stale and (
+                        "%d of its servers would not boot it (%s)"
+                        % (len(stale), ", ".join(sorted(stale))))
+        except (Exception, eventlet.Timeout) as exc:
+            reason = _image_check_failure(exc)
+        if reason:
+            LOG.warning("Nodegroup %s keeps image %s instead of template "
+                        "image %s: %s", nodegroup.uuid, nodegroup.image_id,
+                        cluster_template.image_id, reason)
+            return None
+        return new_image
+
+    def _image_on_bus(self, osc, image_ref, bus):
+        """ID of the copy of an image on another disk bus, or None.
+
+        Glance keeps the bus on the image, so an operator uploads the same
+        file twice; the data hash ties the copies, whatever their names.
+        """
+        image = self._glance_image(osc, image_ref)
+        data = image.get("os_hash_value")
+        if not data:
+            return None
+        copies = sorted(
+            copy["id"] for copy in osc.glance().images.list(
+                filters={"os_hash_value": data})
+            if copy["id"] != image["id"]
+            and copy.get("status", "active") == "active"
+            and copy.get("os_distro") == image.get("os_distro")
+            and (copy.get("hw_disk_bus") or "virtio") == bus)
+        return copies[0] if copies else None
+
     def upgrade_cluster(
         self,
         context,
@@ -2918,51 +3694,27 @@ class KubernetesDriver(HeatDriver):
     ):
         raise NotImplementedError("Must implement 'upgrade_cluster'")
 
+    def get_heat_params(self, cluster_template):
+        kube_tag = cluster_template.labels.get("kube_tag")
+        if not kube_tag:
+            reason = (
+                "Cluster template %s does not contain the upgrade label "
+                "kube_tag"
+            ) % cluster_template.name
+            raise exception.InvalidClusterTemplateForUpgrade(reason=reason)
+        return {
+            "kube_tag": kube_tag,
+            "kube_version": kube_tag,
+            "master_kube_tag": kube_tag,
+            "minion_kube_tag": kube_tag,
+        }
+
 
 class FedoraKubernetesDriver(KubernetesDriver):
     """Base driver for Kubernetes clusters."""
 
-    def get_heat_params(self, cluster_template):
-        heat_params = {}
-        try:
-            kube_tag = cluster_template.labels["kube_tag"]
-            kube_tag_params = {
-                "kube_tag": kube_tag,
-                "kube_version": kube_tag,
-                "master_kube_tag": kube_tag,
-                "minion_kube_tag": kube_tag,
-            }
-            heat_params.update(kube_tag_params)
-        except KeyError:
-            LOG.debug(
-                ("Cluster template %s does not contain a valid kube_tag"),
-                cluster_template.name,
-            )
-
-        # If both keys are present, only ostree_commit is chosen.
-        for ostree_tag in ["ostree_commit", "ostree_remote"]:
-            if ostree_tag not in cluster_template.labels:
-                continue
-            try:
-                ostree_param = {ostree_tag: cluster_template.labels[ostree_tag]}
-                heat_params.update(ostree_param)
-                break
-            except KeyError:
-                LOG.debug(
-                    "Cluster template %s does not define %s",
-                    cluster_template.name,
-                    ostree_tag,
-                )
-
-        upgrade_labels = ["kube_tag", "ostree_remote", "ostree_commit"]
-        if not any([u in heat_params.keys() for u in upgrade_labels]):
-            reason = (
-                "Cluster template %s does not contain any supported "
-                "upgrade labels: [%s]"
-            ) % (cluster_template.name, ", ".join(upgrade_labels))
-            raise exception.InvalidClusterTemplateForUpgrade(reason=reason)
-
-        return heat_params
+    # CA bundle path the heat-container-agent unit needs on Fedora 44+.
+    boot_config_marker = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
 
     @staticmethod
     def get_new_labels(nodegroup, cluster_template):
@@ -3044,10 +3796,16 @@ class FedoraKubernetesDriver(KubernetesDriver):
             # make sure that the is_master condition fails.
             heat_params["worker_role"] = nodegroup.role
 
+        previous_image = self._followed_template_image(
+            context, cluster, nodegroup)
+
         # we need to set the whole dict to the object
         # and not just update the existing labels. This
         # is how obj_what_changed works.
-        nodegroup.labels = new_labels = self.get_new_labels(nodegroup, cluster_template)
+        new_labels = self.get_new_labels(nodegroup, cluster_template)
+        if nodegroup.is_default:
+            self._keep_cilium(cluster, cluster_template, new_labels)
+        nodegroup.labels = new_labels
 
         if nodegroup.is_default:
             cluster.cluster_template_id = cluster_template.uuid
@@ -3078,43 +3836,18 @@ class FedoraKubernetesDriver(KubernetesDriver):
                 context, cluster
             )
 
+        image_ng = self._worker_image_nodegroup(cluster, nodegroup)
+        worker_image = self._upgrade_worker_image(
+            context, osc, cluster_template, image_ng, previous_image)
+        if worker_image:
+            heat_params["minion_image"] = worker_image
+
         tpl_files, template = template_utils.get_template_contents(template_path)
         environment_files, env_map = self._get_env_files(template_path, env_files)
         tpl_files.update(env_map)
-        template, aliased = (
-            self._alias_resource_group_child_templates_for_rolling_migration(
-                template, tpl_files
-            )
-        )
-        # Recover clusters already broken by a prior failed migration attempt:
-        # pin the genuine pre-migration child templates (fetched from the
-        # untouched member stacks) under their original keys so stale member
-        # definitions validate against the schema they were created with.
-        self._pin_existing_child_templates_from_members(
-            osc, stack_id, aliased, tpl_files
-        )
-
-        # Fetch the current stack parameters, then re-declare in the new
-        # template any the new template dropped.  A rolling ``existing: True``
-        # update keeps retained (non-batch) members referencing those removed
-        # parameters via ``{get_param: X}``; re-declaring keeps the references
-        # resolvable instead of failing ``Property X not assigned`` (the
-        # parameter-side counterpart to the alias/pin child-schema step).
-        # Handles removed, renamed, or deprecated parameters automatically —
-        # no hardcoded deprecation list.
-        raw_parameters = osc.heat().stacks.get(stack_id).parameters.copy()
-        # Recover values for params the retained RG members still reference
-        # but a prior stored (failed) migration already dropped from the
-        # parent -- without this, injection has no value source and every
-        # retry fails "Property X not assigned".
-        raw_parameters = self._recover_dropped_group_param_values(
-            osc, stack_id, raw_parameters
-        )
+        template, stack, raw_parameters = self._migration_safe_template(
+            osc, stack_id, template, tpl_files)
         current_parameters = heat_tdef.omit_masked_heat_parameters(raw_parameters)
-        # Pass RAW params (masked included) so masked-but-dropped parameters
-        # like `password` are still re-declared; their masked value is never
-        # passed back — existing: True preserves the real one.
-        template = self._inject_deprecated_parameters(template, raw_parameters)
 
         self._set_non_rotation_stack_flags(
             heat_params,
@@ -3122,6 +3855,8 @@ class FedoraKubernetesDriver(KubernetesDriver):
             ca_rotation_id=self._live_ca_rotation_id(osc, cluster),
         )
         heat_params["update_max_batch_size"] = max_batch_size or 1
+        if self._rolls_serially(osc, stack, heat_params):
+            heat_params["update_max_batch_size"] = 1
         heat_params["timestamp_upgrade"] = self._get_reconcile_timestamp()
 
         fields = {
@@ -3163,7 +3898,11 @@ class FedoraKubernetesDriver(KubernetesDriver):
         # config references during template migration.
         self._prepare_stack_for_template_update(osc, stack_id)
         osc.heat().stacks.update(stack_id, **fields)
+        self.stack_update_accepted = True
 
+        if worker_image:
+            image_ng.image_id = worker_image
+            image_ng.save()
         # save the nodegroup and cluster
         nodegroup.save()
         cluster.save()
@@ -3172,66 +3911,9 @@ class FedoraKubernetesDriver(KubernetesDriver):
         LOG.info("Triggered upgrade of cluster %s", cluster.uuid)
         return cluster.uuid
 
-    def get_nodegroup_extra_params(self, cluster, osc):
-        network = osc.heat().resources.get(cluster.stack_id, "network")
-        secgroup = osc.heat().resources.get(cluster.stack_id, "secgroup_kube_minion")
-        for output in osc.heat().stacks.get(cluster.stack_id).outputs:
-            if output["output_key"] == "api_address":
-                api_address = output["output_value"]
-                break
-        extra_params = {
-            "existing_master_private_ip": api_address,
-            "existing_security_group": secgroup.attributes["id"],
-            "fixed_network": network.attributes["fixed_network"],
-            "fixed_subnet": network.attributes["fixed_subnet"],
-        }
-        return extra_params
-
 
 class UbuntuKubernetesDriver(KubernetesDriver):
     """Base driver for Kubernetes clusters."""
-
-    def get_heat_params(self, cluster_template):
-        heat_params = {}
-        try:
-            kube_tag = cluster_template.labels["kube_tag"]
-            kube_tag_params = {
-                "kube_tag": kube_tag,
-                "kube_version": kube_tag,
-                "master_kube_tag": kube_tag,
-                "minion_kube_tag": kube_tag,
-            }
-            heat_params.update(kube_tag_params)
-        except KeyError:
-            LOG.debug(
-                ("Cluster template %s does not contain a valid kube_tag"),
-                cluster_template.name,
-            )
-
-        # If both keys are present, only ostree_commit is chosen.
-        for ostree_tag in ["ostree_commit", "ostree_remote"]:
-            if ostree_tag not in cluster_template.labels:
-                continue
-            try:
-                ostree_param = {ostree_tag: cluster_template.labels[ostree_tag]}
-                heat_params.update(ostree_param)
-                break
-            except KeyError:
-                LOG.debug(
-                    "Cluster template %s does not define %s",
-                    cluster_template.name,
-                    ostree_tag,
-                )
-
-        upgrade_labels = ["kube_tag", "ostree_remote", "ostree_commit"]
-        if not any([u in heat_params.keys() for u in upgrade_labels]):
-            reason = (
-                "Cluster template %s does not contain any supported "
-                "upgrade labels: [%s]"
-            ) % (cluster_template.name, ", ".join(upgrade_labels))
-            raise exception.InvalidClusterTemplateForUpgrade(reason=reason)
-
-        return heat_params
 
     @staticmethod
     def get_new_labels(nodegroup, cluster_template):
@@ -3313,10 +3995,16 @@ class UbuntuKubernetesDriver(KubernetesDriver):
             # make sure that the is_master condition fails.
             heat_params["worker_role"] = nodegroup.role
 
+        previous_image = self._followed_template_image(
+            context, cluster, nodegroup)
+
         # we need to set the whole dict to the object
         # and not just update the existing labels. This
         # is how obj_what_changed works.
-        nodegroup.labels = new_labels = self.get_new_labels(nodegroup, cluster_template)
+        new_labels = self.get_new_labels(nodegroup, cluster_template)
+        if nodegroup.is_default:
+            self._keep_cilium(cluster, cluster_template, new_labels)
+        nodegroup.labels = new_labels
 
         if nodegroup.is_default:
             cluster.cluster_template_id = cluster_template.uuid
@@ -3346,43 +4034,18 @@ class UbuntuKubernetesDriver(KubernetesDriver):
                 context, cluster
             )
 
+        image_ng = self._worker_image_nodegroup(cluster, nodegroup)
+        worker_image = self._upgrade_worker_image(
+            context, osc, cluster_template, image_ng, previous_image)
+        if worker_image:
+            heat_params["minion_image"] = worker_image
+
         tpl_files, template = template_utils.get_template_contents(template_path)
         environment_files, env_map = self._get_env_files(template_path, env_files)
         tpl_files.update(env_map)
-        template, aliased = (
-            self._alias_resource_group_child_templates_for_rolling_migration(
-                template, tpl_files
-            )
-        )
-        # Recover clusters already broken by a prior failed migration attempt:
-        # pin the genuine pre-migration child templates (fetched from the
-        # untouched member stacks) under their original keys so stale member
-        # definitions validate against the schema they were created with.
-        self._pin_existing_child_templates_from_members(
-            osc, stack_id, aliased, tpl_files
-        )
-
-        # Fetch the current stack parameters, then re-declare in the new
-        # template any the new template dropped.  A rolling ``existing: True``
-        # update keeps retained (non-batch) members referencing those removed
-        # parameters via ``{get_param: X}``; re-declaring keeps the references
-        # resolvable instead of failing ``Property X not assigned`` (the
-        # parameter-side counterpart to the alias/pin child-schema step).
-        # Handles removed, renamed, or deprecated parameters automatically —
-        # no hardcoded deprecation list.
-        raw_parameters = osc.heat().stacks.get(stack_id).parameters.copy()
-        # Recover values for params the retained RG members still reference
-        # but a prior stored (failed) migration already dropped from the
-        # parent -- without this, injection has no value source and every
-        # retry fails "Property X not assigned".
-        raw_parameters = self._recover_dropped_group_param_values(
-            osc, stack_id, raw_parameters
-        )
+        template, stack, raw_parameters = self._migration_safe_template(
+            osc, stack_id, template, tpl_files)
         current_parameters = heat_tdef.omit_masked_heat_parameters(raw_parameters)
-        # Pass RAW params (masked included) so masked-but-dropped parameters
-        # like `password` are still re-declared; their masked value is never
-        # passed back — existing: True preserves the real one.
-        template = self._inject_deprecated_parameters(template, raw_parameters)
 
         self._set_non_rotation_stack_flags(
             heat_params,
@@ -3390,6 +4053,8 @@ class UbuntuKubernetesDriver(KubernetesDriver):
             ca_rotation_id=self._live_ca_rotation_id(osc, cluster),
         )
         heat_params["update_max_batch_size"] = max_batch_size or 1
+        if self._rolls_serially(osc, stack, heat_params):
+            heat_params["update_max_batch_size"] = 1
         heat_params["timestamp_upgrade"] = self._get_reconcile_timestamp()
 
         fields = {
@@ -3431,7 +4096,11 @@ class UbuntuKubernetesDriver(KubernetesDriver):
         # config references during template migration.
         self._prepare_stack_for_template_update(osc, stack_id)
         osc.heat().stacks.update(stack_id, **fields)
+        self.stack_update_accepted = True
 
+        if worker_image:
+            image_ng.image_id = worker_image
+            image_ng.save()
         # save the nodegroup and cluster
         nodegroup.save()
         cluster.save()
@@ -3439,21 +4108,6 @@ class UbuntuKubernetesDriver(KubernetesDriver):
         # The update of a nodegroup will trigger a cluster upgrade.
         LOG.info("Triggered upgrade of cluster %s", cluster.uuid)
         return cluster.uuid
-
-    def get_nodegroup_extra_params(self, cluster, osc):
-        network = osc.heat().resources.get(cluster.stack_id, "network")
-        secgroup = osc.heat().resources.get(cluster.stack_id, "secgroup_kube_minion")
-        for output in osc.heat().stacks.get(cluster.stack_id).outputs:
-            if output["output_key"] == "api_address":
-                api_address = output["output_value"]
-                break
-        extra_params = {
-            "existing_master_private_ip": api_address,
-            "existing_security_group": secgroup.attributes["id"],
-            "fixed_network": network.attributes["fixed_network"],
-            "fixed_subnet": network.attributes["fixed_subnet"],
-        }
-        return extra_params
 
 
 class HeatPoller(object):
@@ -3529,6 +4183,23 @@ class HeatPoller(object):
                 return True
         return False
 
+    def _preparing_update(self, stack):
+        """Whether the conductor still prepares the update it claimed.
+
+        The stack shows the previous operation's outcome until then; a
+        claim past its TTL lost its conductor and the stack is taken as is.
+        """
+        ng = self.nodegroup
+        return (
+            ng.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+            and ng.status_reason == conductor_utils.PREPARING_UPDATE
+            and not stack.stack_status.endswith("_IN_PROGRESS")
+            and not timeutils.is_older_than(
+                ng.updated_at or ng.created_at,
+                conductor_utils.PREPARING_UPDATE_TTL,
+            )
+        )
+
     def extract_nodegroup_status(self):
 
         if self.nodegroup.stack_id is None:
@@ -3552,6 +4223,14 @@ class HeatPoller(object):
             stack = self.openstack_client.heat().stacks.get(
                 self.nodegroup.stack_id, resolve_outputs=False
             )
+
+            if self._preparing_update(stack):
+                return NodeGroupStatus(
+                    name=self.nodegroup.name,
+                    status=self.nodegroup.status,
+                    is_default=self.nodegroup.is_default,
+                    reason=self.nodegroup.status_reason,
+                )
 
             if stack.stack_status in (
                 fields.ClusterStatus.CREATE_COMPLETE,
@@ -3628,7 +4307,8 @@ class HeatPoller(object):
                     self._sync_cluster_status(stack)
                 self._nodegroup_failed(stack)
         except heatexc.NotFound:
-            self._sync_missing_heat_stack()
+            if self._sync_missing_heat_stack():
+                return
         return NodeGroupStatus(
             name=self.nodegroup.name,
             status=self.nodegroup.status,
@@ -3756,14 +4436,19 @@ class HeatPoller(object):
         )
 
     def _sync_missing_heat_stack(self):
+        """Returns True when the nodegroup record went with its stack."""
         if self.nodegroup.status == fields.ClusterStatus.DELETE_IN_PROGRESS:
+            if not self.nodegroup.is_default:
+                # A stack that is gone never reads DELETE_COMPLETE.
+                self.nodegroup.destroy()
+                return True
             self._sync_missing_stack(fields.ClusterStatus.DELETE_COMPLETE)
-            if self.nodegroup.is_default:
-                self._check_delete_complete()
+            self._check_delete_complete()
         elif self.nodegroup.status == fields.ClusterStatus.CREATE_IN_PROGRESS:
             self._sync_missing_stack(fields.ClusterStatus.CREATE_FAILED)
         elif self.nodegroup.status == fields.ClusterStatus.UPDATE_IN_PROGRESS:
             self._sync_missing_stack(fields.ClusterStatus.UPDATE_FAILED)
+        return False
 
     def _check_delete_complete(self):
         default_ng_statuses = [ng.status for ng in self.default_ngs]
@@ -3776,7 +4461,7 @@ class HeatPoller(object):
     def _sync_missing_stack(self, new_status):
         self.nodegroup.status = new_status
         self.nodegroup.status_reason = (
-            _("Stack with id %s not found in Heat.") % self.cluster.stack_id
+            _("Stack with id %s not found in Heat.") % self.nodegroup.stack_id
         )
         self.nodegroup.save()
         LOG.info(

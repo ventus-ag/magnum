@@ -22,6 +22,7 @@ import six
 
 from magnum.common import exception
 from magnum.common import profiler
+from magnum.conductor import utils as conductor_utils
 import magnum.conf
 from magnum.drivers.common import driver
 from magnum.i18n import _
@@ -97,17 +98,25 @@ class Handler(object):
             raise
         return nodegroup
 
+    def nodegroup_image_blocker(self, context, cluster, nodegroup):
+        cluster_driver = driver.Driver.get_driver_for_cluster(context,
+                                                              cluster)
+        return cluster_driver.nodegroup_image_blocker(context, cluster,
+                                                      nodegroup)
+
     @allowed_operation
-    def nodegroup_update(self, context, cluster, nodegroup):
+    def nodegroup_update(self, context, cluster, nodegroup,
+                         resume_image=False):
         LOG.debug("nodegroup_conductor nodegroup_update")
-        cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
-        cluster.save()
-        nodegroup.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+        claimed = conductor_utils.claim_update(cluster, nodegroup)
 
         try:
             cluster_driver = driver.Driver.get_driver_for_cluster(context,
                                                                   cluster)
-            cluster_driver.update_nodegroup(context, cluster, nodegroup)
+            # Passed only when asked for: other drivers do not take it.
+            extra = {'resume_image': True} if resume_image else {}
+            cluster_driver.update_nodegroup(context, cluster, nodegroup,
+                                            **extra)
             nodegroup.save()
             if nodegroup.is_default and nodegroup.flavor_id:
                 # Mirror a flavor change onto the cluster's creation-time
@@ -122,23 +131,28 @@ class Handler(object):
                     cluster.flavor_id = nodegroup.flavor_id
                     cluster.save()
         except Exception as e:
-            nodegroup.status = fields.ClusterStatus.UPDATE_FAILED
+            nodegroup.status = conductor_utils.refused_update_status(e)
             nodegroup.status_reason = six.text_type(e)
             nodegroup.save()
-            cluster.status = fields.ClusterStatus.UPDATE_FAILED
+            cluster.status = nodegroup.status
             cluster.save()
+            conductor_utils.release_claim(claimed)
             if isinstance(e, exc.HTTPBadRequest):
                 e = exception.InvalidParameterValue(message=six.text_type(e))
                 raise e
             raise
 
+        conductor_utils.release_claim(claimed)
         return nodegroup
 
     def nodegroup_delete(self, context, cluster, nodegroup):
         LOG.debug("nodegroup_conductor nodegroup_delete")
         cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
         cluster.save()
+        # Saved: a stack that is already gone is only told apart by the
+        # status poll, which reads the nodegroup record.
         nodegroup.status = fields.ClusterStatus.DELETE_IN_PROGRESS
+        nodegroup.save()
 
         try:
             cluster_driver = driver.Driver.get_driver_for_cluster(context,

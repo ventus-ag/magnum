@@ -251,6 +251,9 @@ class TestPatch(api_base.FunctionalTest):
         p = mock.patch.object(attr_validator, 'validate_os_resources')
         self.mock_valid_os_res = p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(attr_validator, 'validate_template_image')
+        self.mock_valid_image = p.start()
+        self.addCleanup(p.stop)
         self.cluster_template = obj_utils.create_test_cluster_template(
             self.context,
             name='cluster_model_example_A',
@@ -414,6 +417,41 @@ class TestPatch(api_base.FunctionalTest):
         response = self.get_json('/clustertemplates/%s' %
                                  self.cluster_template.uuid)
         self.assertEqual(response['labels'], {'etcd_volume_size': '1'})
+
+    def test_update_image_of_a_cluster_template_with_cluster(self):
+        cluster_template = obj_utils.create_test_cluster_template(self.context)
+        obj_utils.create_test_cluster(
+            self.context, cluster_template_id=cluster_template.uuid)
+        seen = []
+        self.mock_valid_image.side_effect = (
+            lambda context, old, new: seen.append((old.image_id,
+                                                   new['image_id'])))
+        response = self.patch_json('/clustertemplates/%s' %
+                                   cluster_template.uuid,
+                                   [{'path': '/image_id', 'value': 'fcos-45',
+                                     'op': 'replace'}])
+        self.assertEqual(200, response.status_int)
+        self.assertEqual('fcos-45', response.json['image_id'])
+        self.assertEqual([(cluster_template.image_id, 'fcos-45')], seen)
+
+    def test_update_cluster_template_refuses_an_unfit_image(self):
+        self.mock_valid_image.side_effect = exception.InvalidParameterValue(
+            "Image fcos-45 is not public, the template is.")
+        response = self.patch_json('/clustertemplates/%s' %
+                                   self.cluster_template.uuid,
+                                   [{'path': '/image_id', 'value': 'fcos-45',
+                                     'op': 'replace'}],
+                                   expect_errors=True)
+        self.assertEqual(400, response.status_int)
+        response = self.get_json('/clustertemplates/%s' %
+                                 self.cluster_template.uuid)
+        self.assertEqual('nerdherd', response['image_id'])
+
+    def test_update_cluster_template_checks_only_a_new_image(self):
+        self.patch_json('/clustertemplates/%s' % self.cluster_template.uuid,
+                        [{'path': '/name', 'value': 'renamed',
+                          'op': 'replace'}])
+        self.mock_valid_image.assert_not_called()
 
     def test_update_cluster_template_with_cluster_not_allow_update(self):
         cluster_template = obj_utils.create_test_cluster_template(self.context)

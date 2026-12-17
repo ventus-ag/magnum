@@ -385,6 +385,9 @@ class BayModelsController(base.Controller):
 
         new_baymodel_dict = new_baymodel.as_dict()
         attr_validator.validate_os_resources(context, new_baymodel_dict)
+        if new_baymodel.image_id != baymodel.image_id:
+            attr_validator.validate_template_image(
+                context, baymodel, new_baymodel_dict)
         # check permissions when updating baymodel public flag
         if baymodel.public != new_baymodel.public:
             if not policy.enforce(context, "baymodel:publish", None,

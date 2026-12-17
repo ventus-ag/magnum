@@ -209,6 +209,47 @@ class DbClusterTemplateTestCase(base.DbTestCase):
         self.assertRaises(exception.ClusterTemplateReferenced,
                           self.dbapi.destroy_cluster_template, ct['id'])
 
+    def test_update_image_of_a_cluster_template_in_use(self):
+        ct = utils.create_test_cluster_template()
+        utils.create_test_cluster(cluster_template_id=ct['uuid'])
+        res = self.dbapi.update_cluster_template(ct['id'],
+                                                 {'image_id': 'fcos-45'})
+        self.assertEqual('fcos-45', res.image_id)
+        self.assertRaises(exception.ClusterTemplateReferenced,
+                          self.dbapi.update_cluster_template, ct['id'],
+                          {'image_id': 'fcos-46', 'coe': 'swarm'})
+
+    def _pool_template(self, ref, public=False, pool_project='fake_project'):
+        ct = utils.create_test_cluster_template(
+            name='pool-template', project_id='fake_project', public=public)
+        utils.create_test_nodegroup(
+            is_default=False, project_id=pool_project,
+            labels={'cluster_template_id': ref or ct['uuid']})
+        return ct
+
+    def test_a_template_an_extra_nodegroup_names_is_in_use(self):
+        ct = self._pool_template(None)
+        self.assertRaises(exception.ClusterTemplateReferenced,
+                          self.dbapi.update_cluster_template, ct['id'],
+                          {'coe': 'swarm'})
+        self.assertRaises(exception.ClusterTemplateReferenced,
+                          self.dbapi.destroy_cluster_template, ct['id'])
+
+    def test_a_nodegroup_names_a_template_within_its_reach(self):
+        ct = self._pool_template('pool-template')
+        self.assertRaises(exception.ClusterTemplateReferenced,
+                          self.dbapi.destroy_cluster_template, ct['id'])
+
+    def test_a_template_of_another_project_is_not_named(self):
+        ct = self._pool_template('pool-template', pool_project='other')
+        self.dbapi.destroy_cluster_template(ct['id'])
+
+    def test_a_public_template_is_named_from_any_project(self):
+        ct = self._pool_template('pool-template', public=True,
+                                 pool_project='other')
+        self.assertRaises(exception.ClusterTemplateReferenced,
+                          self.dbapi.destroy_cluster_template, ct['id'])
+
     def test_create_cluster_template_already_exists(self):
         uuid = uuidutils.generate_uuid()
         utils.create_test_cluster_template(id=1, uuid=uuid)

@@ -206,6 +206,11 @@ parameters:
     type: string
     description: network driver to use for instantiating container networks
 
+  network_driver_generation:
+    type: string
+    description: when the network driver last changed
+    default: "0"
+
   secgroup_kube_master_id:
     type: string
     description: ID of the security group for kubernetes master.
@@ -569,6 +574,7 @@ resources:
         - name: DOCKER_VOLUME_SIZE
         - name: DOCKER_STORAGE_DRIVER
         - name: NETWORK_DRIVER
+        - name: NETWORK_DRIVER_GENERATION
         - name: FLANNEL_NETWORK_CIDR
         - name: FLANNEL_BACKEND
         - name: PODS_NETWORK_CIDR
@@ -669,6 +675,7 @@ resources:
         DOCKER_VOLUME_SIZE: { get_param: docker_volume_size }
         DOCKER_STORAGE_DRIVER: { get_param: docker_storage_driver }
         NETWORK_DRIVER: { get_param: network_driver }
+        NETWORK_DRIVER_GENERATION: { get_param: network_driver_generation }
         FLANNEL_NETWORK_CIDR: { get_param: flannel_network_cidr }
         FLANNEL_BACKEND: { get_param: flannel_backend }
         PODS_NETWORK_CIDR: { get_param: pods_network_cidr }

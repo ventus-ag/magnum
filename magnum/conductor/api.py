@@ -92,7 +92,7 @@ class API(rpc_service.API):
 
     def cluster_upgrade_async(self, cluster, cluster_template, max_batch_size,
                               nodegroup):
-        return self._call('cluster_upgrade',
+        self._cast('cluster_upgrade',
                           cluster=cluster,
                           cluster_template=cluster_template,
                           max_batch_size=max_batch_size,
@@ -172,8 +172,15 @@ class API(rpc_service.API):
         return self._call('nodegroup_update', cluster=cluster,
                           nodegroup=nodegroup)
 
-    def nodegroup_update_async(self, cluster, nodegroup):
-        self._cast('nodegroup_update', cluster=cluster, nodegroup=nodegroup)
+    def nodegroup_update_async(self, cluster, nodegroup, resume_image=False):
+        # Sent only when asked for: an older conductor does not know it.
+        extra = {'resume_image': True} if resume_image else {}
+        self._cast('nodegroup_update', cluster=cluster, nodegroup=nodegroup,
+                   **extra)
+
+    def nodegroup_image_blocker(self, cluster, nodegroup):
+        return self._call('nodegroup_image_blocker', cluster=cluster,
+                          nodegroup=nodegroup)
 
 
 @profiler.trace_cls("rpc")

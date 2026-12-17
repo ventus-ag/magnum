@@ -24,6 +24,7 @@ from magnum.common import utils
 import magnum.conf
 from magnum.i18n import _
 from magnum import objects
+from magnum.objects import fields
 
 CONF = magnum.conf.CONF
 
@@ -157,3 +158,11 @@ def get_labels_diff(parent_labels, labels):
         except KeyError:
             labels_added[key] = value
     return labels_overridden, labels_added, labels_skipped
+
+
+def validate_resize_start(cluster):
+    """Refuse here what the conductor would refuse: the resize is cast."""
+    if cluster.status not in fields.ClusterStatus.RESIZE_FROM:
+        raise exception.NotSupported(
+            operation='Resizing a cluster when status is "%s"'
+            % cluster.status)

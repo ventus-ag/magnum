@@ -379,12 +379,28 @@ class Connection(api.Connection):
             raise exception.ClusterTemplateNotFound(
                 clustertemplate=cluster_template_name)
 
-    def _is_cluster_template_referenced(self, session, cluster_template_uuid):
-        """Checks whether the ClusterTemplate is referenced by cluster(s)."""
+    def _is_cluster_template_referenced(self, session, cluster_template):
+        """Checks whether clusters or nodegroups use the ClusterTemplate.
+
+        An extra nodegroup names its template in the cluster_template_id
+        label, by UUID or, within the template's reach, by name.
+        """
         query = model_query(models.Cluster, session=session)
         query = self._add_clusters_filters(query, {'cluster_template_id':
-                                                   cluster_template_uuid})
-        return query.count() != 0
+                                                   cluster_template['uuid']})
+        if query.count():
+            return True
+        query = model_query(models.NodeGroup, session=session).filter(
+            sa.type_coerce(models.NodeGroup.labels, sa.String).like(
+                '%cluster_template_id%'))
+        for ng in query:
+            ref = (ng.labels or {}).get('cluster_template_id')
+            if ref == cluster_template['uuid'] or (
+                    ref == cluster_template['name'] and (
+                        cluster_template['public'] or
+                        ng.project_id == cluster_template['project_id'])):
+                return True
+        return False
 
     def _is_publishing_cluster_template(self, values):
         if (len(values) == 1 and (
@@ -406,7 +422,7 @@ class Connection(api.Connection):
                     clustertemplate=cluster_template_id)
 
             if self._is_cluster_template_referenced(
-                    session, cluster_template_ref['uuid']):
+                    session, cluster_template_ref):
                 raise exception.ClusterTemplateReferenced(
                     clustertemplate=cluster_template_id)
 
@@ -431,12 +447,11 @@ class Connection(api.Connection):
                 raise exception.ClusterTemplateNotFound(
                     clustertemplate=cluster_template_id)
 
-            if self._is_cluster_template_referenced(session, ref['uuid']):
-                # Allow updating public, hidden, name, and labels on
-                # referenced templates.  Labels control addon versions
-                # and feature flags that operators need to update
-                # without recreating templates.
-                allowed_keys = {'public', 'hidden', 'name', 'labels'}
+            if self._is_cluster_template_referenced(session, ref):
+                # A new image reaches new clusters and new nodegroups
+                # only: a nodegroup keeps the image it recorded.
+                allowed_keys = {'public', 'hidden', 'name', 'labels',
+                                'image_id'}
                 if (not self._is_publishing_cluster_template(values) and
                         not set(values.keys()).issubset(allowed_keys)):
                     raise exception.ClusterTemplateReferenced(

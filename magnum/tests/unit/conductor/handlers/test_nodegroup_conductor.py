@@ -20,6 +20,8 @@ from heatclient import exc
 
 from magnum.common import exception
 from magnum.conductor.handlers import nodegroup_conductor
+from magnum.conductor import utils as conductor_utils
+from magnum import objects
 from magnum.objects import fields
 from magnum.tests.unit.db import base as db_base
 from magnum.tests.unit.objects import utils as obj_utils
@@ -106,6 +108,55 @@ class TestHandler(db_base.DbTestCase):
                          self.nodegroup.status)
 
     @patch('magnum.drivers.common.driver.Driver.get_driver')
+    def test_nodegroup_update_shows_while_it_is_prepared(self,
+                                                         mock_get_driver):
+        seen = []
+
+        def prepare(context, cluster, nodegroup):
+            stored = objects.NodeGroup.get(self.context, self.cluster.uuid,
+                                           self.nodegroup.uuid)
+            seen.append((stored.status, stored.status_reason,
+                         objects.Cluster.get_by_uuid(
+                             self.context, self.cluster.uuid).status))
+        mock_get_driver.return_value.update_nodegroup.side_effect = prepare
+
+        self.handler.nodegroup_update(self.context, self.cluster,
+                                      self.nodegroup)
+
+        self.assertEqual([(fields.ClusterStatus.UPDATE_IN_PROGRESS,
+                           conductor_utils.PREPARING_UPDATE,
+                           fields.ClusterStatus.UPDATE_IN_PROGRESS)], seen)
+        stored = objects.NodeGroup.get(self.context, self.cluster.uuid,
+                                       self.nodegroup.uuid)
+        self.assertEqual(fields.ClusterStatus.UPDATE_IN_PROGRESS,
+                         stored.status)
+        self.assertIsNone(stored.status_reason)
+
+    @patch('magnum.drivers.common.driver.Driver.get_driver')
+    def test_nodegroup_update_resuming_an_image_roll(self, mock_get_driver):
+        mock_driver = mock_get_driver.return_value
+
+        self.handler.nodegroup_update(self.context, self.cluster,
+                                      self.nodegroup, resume_image=True)
+
+        mock_driver.update_nodegroup.assert_called_once_with(
+            self.context, self.cluster, self.nodegroup, resume_image=True)
+
+    @patch('magnum.drivers.common.driver.Driver.get_driver')
+    def test_nodegroup_image_blocker_changes_nothing(self, mock_get_driver):
+        mock_driver = mock_get_driver.return_value
+        mock_driver.nodegroup_image_blocker.return_value = 'replace nodes'
+        status = self.cluster.status
+
+        self.assertEqual('replace nodes', self.handler.nodegroup_image_blocker(
+            self.context, self.cluster, self.nodegroup))
+
+        mock_driver.nodegroup_image_blocker.assert_called_once_with(
+            self.context, self.cluster, self.nodegroup)
+        self.assertEqual(status, self.cluster.status)
+        self.assertEqual(set(), self.cluster.obj_what_changed())
+
+    @patch('magnum.drivers.common.driver.Driver.get_driver')
     def test_nodegroup_update_failed(self, mock_get_driver):
         mock_driver = mock.MagicMock()
         mock_get_driver.return_value = mock_driver
@@ -121,6 +172,22 @@ class TestHandler(db_base.DbTestCase):
         self.assertEqual(fields.ClusterStatus.UPDATE_FAILED,
                          self.nodegroup.status)
         self.assertEqual("Update failed", self.nodegroup.status_reason)
+
+    @patch('magnum.drivers.common.driver.Driver.get_driver')
+    def test_nodegroup_update_refused_by_a_running_update(self,
+                                                          mock_get_driver):
+        # The poller reads only what is in progress: a record failed here
+        # would never see the running update end.
+        mock_get_driver.return_value.update_nodegroup.side_effect = (
+            exception.OperationInProgress("still updating"))
+        self.assertRaises(exception.OperationInProgress,
+                          self.handler.nodegroup_update,
+                          self.context, self.cluster, self.nodegroup)
+        self.assertEqual(fields.ClusterStatus.UPDATE_IN_PROGRESS,
+                         self.cluster.status)
+        self.assertEqual(fields.ClusterStatus.UPDATE_IN_PROGRESS,
+                         self.nodegroup.status)
+        self.assertEqual("still updating", self.nodegroup.status_reason)
 
     @patch('magnum.drivers.common.driver.Driver.get_driver')
     def test_nodegroup_update_failed_bad_request(self, mock_get_driver):
@@ -153,6 +220,17 @@ class TestHandler(db_base.DbTestCase):
                          self.cluster.status)
         self.assertEqual(fields.ClusterStatus.DELETE_IN_PROGRESS,
                          self.nodegroup.status)
+
+    @patch('magnum.drivers.common.driver.Driver.get_driver')
+    def test_nodegroup_delete_saves_the_status(self, mock_get_driver):
+        mock_get_driver.return_value = mock.MagicMock()
+        nodegroup = mock.MagicMock()
+        saved = []
+        nodegroup.save.side_effect = lambda: saved.append(nodegroup.status)
+
+        self.handler.nodegroup_delete(self.context, self.cluster, nodegroup)
+
+        self.assertEqual([fields.ClusterStatus.DELETE_IN_PROGRESS], saved)
 
     @patch('magnum.drivers.common.driver.Driver.get_driver')
     def test_nodegroup_delete_stack_not_found(self, mock_get_driver):

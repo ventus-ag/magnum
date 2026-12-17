@@ -137,6 +137,20 @@ class RPCAPITestCase(base.DbTestCase):
                           cluster=self.fake_cluster,
                           nodegroup=self.fake_nodegroups['worker'])
 
+    def test_nodegroup_update_async_names_a_resumed_roll_only_when_asked(
+            self):
+        rpcapi = conductor_rpcapi.API(topic='fake-topic')
+        with mock.patch.object(rpcapi, '_cast') as cast:
+            rpcapi.nodegroup_update_async('cluster', 'nodegroup')
+            rpcapi.nodegroup_update_async('cluster', 'nodegroup',
+                                          resume_image=True)
+
+        sent = dict(cluster='cluster', nodegroup='nodegroup')
+        self.assertEqual(
+            [mock.call('nodegroup_update', **sent),
+             mock.call('nodegroup_update', resume_image=True, **sent)],
+            cast.call_args_list)
+
     def test_nodegroup_delete(self):
         self._test_rpcapi('nodegroup_delete',
                           'call',

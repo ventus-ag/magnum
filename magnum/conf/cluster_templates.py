@@ -23,7 +23,8 @@ cluster_template_opts = [
                 help=_("Allowed network drivers for kubernetes "
                        "cluster-templates. Use 'all' keyword to allow all "
                        "drivers supported for kubernetes cluster-templates. "
-                       "Supported network drivers include flannel."),
+                       "Supported network drivers include flannel, calico "
+                       "and cilium."),
                 deprecated_group='baymodel'),
     cfg.StrOpt('kubernetes_default_network_driver',
                default='flannel',

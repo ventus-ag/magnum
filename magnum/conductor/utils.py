@@ -21,11 +21,70 @@ from pycadf import resource
 from wsme import types as wtypes
 
 from magnum.common import clients
+from magnum.common import exception
 from magnum.common import rpc
 from magnum.objects import cluster
 from magnum.objects import cluster_template
 from magnum.objects import fields
 from magnum.objects import nodegroup
+
+
+PREPARING_UPDATE = 'Preparing the stack update'
+# A claim this old lost its conductor: the poller takes the stack as it is.
+PREPARING_UPDATE_TTL = 900
+
+
+def _save_status(record, **values):
+    """Write status fields only: other changes wait until a stack took them."""
+    if isinstance(record, nodegroup.NodeGroup):
+        record.dbapi.update_nodegroup(record.cluster_id, record.uuid, values)
+    else:
+        record.dbapi.update_cluster(record.uuid, values)
+    for field, value in values.items():
+        setattr(record, field, value)
+    record.obj_reset_changes(list(values))
+
+
+def claim_update(*records):
+    """Mark clusters and nodegroups in progress as an update is taken.
+
+    The stack moves only once the conductor has prepared the update, a
+    minute or more later. Until then the status poller keeps a claimed
+    nodegroup in progress, so the update shows at once and a second one
+    is refused. Returns what release_claim puts back.
+    """
+    claimed = []
+    for record in records:
+        claimed.append((record, record.status, record.status_reason))
+        _save_status(record, status=fields.ClusterStatus.UPDATE_IN_PROGRESS,
+                     status_reason=PREPARING_UPDATE)
+    return claimed
+
+
+def release_claim(claimed, refused=False):
+    """Drop the claim of records the operation left untouched.
+
+    Prepared: the stack carries on and the poller follows it. Refused:
+    the records get back what they read before.
+    """
+    for record, status, reason in claimed:
+        if record.status_reason != PREPARING_UPDATE:
+            continue
+        if refused:
+            _save_status(record, status=status, status_reason=reason)
+        else:
+            _save_status(record, status_reason=None)
+
+
+def refused_update_status(error):
+    """Status of a cluster or nodegroup whose update the driver refused.
+
+    A stack that is still updating has not failed: the record stays in
+    progress, so the status poller keeps reading it.
+    """
+    if isinstance(error, exception.OperationInProgress):
+        return fields.ClusterStatus.UPDATE_IN_PROGRESS
+    return fields.ClusterStatus.UPDATE_FAILED
 
 
 def retrieve_cluster(context, cluster_ident):
@@ -184,6 +243,9 @@ def _get_nodegroup_object(context, cluster, node_count, is_master=False):
     else:
         ng.flavor_id = cluster.flavor_id or cluster.cluster_template.flavor_id
         ng.role = "worker"
+        # Masters always boot the template image.
+        ng.image_id = ((cluster.labels or {}).get('worker_image_id') or
+                       ng.image_id)
     ng.name = "default-%s" % ng.role
     ng.is_default = True
     ng.status = fields.ClusterStatus.CREATE_IN_PROGRESS

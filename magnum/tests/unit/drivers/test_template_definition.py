@@ -737,8 +737,6 @@ class AtomicK8sTemplateDefinitionTestCase(BaseK8sTemplateDefinitionTestCase):
         boot_volume_size = mock_cluster.labels.get('boot_volume_size')
         boot_volume_type = mock_cluster.labels.get('boot_volume_type')
         etcd_volume_type = mock_cluster.labels.get('etcd_volume_type')
-        ostree_remote = mock_cluster.labels.get('ostree_remote')
-        ostree_commit = mock_cluster.labels.get('ostree_commit')
         use_podman = mock_cluster.labels.get('use_podman')
         selinux_mode = mock_cluster.labels.get('selinux_mode')
         container_runtime = mock_cluster.labels.get('container_runtime')
@@ -855,8 +853,6 @@ class AtomicK8sTemplateDefinitionTestCase(BaseK8sTemplateDefinitionTestCase):
             'boot_volume_size': boot_volume_size,
             'boot_volume_type': boot_volume_type,
             'etcd_volume_type': etcd_volume_type,
-            'ostree_remote': ostree_remote,
-            'ostree_commit': ostree_commit,
             'use_podman': use_podman,
             'selinux_mode': selinux_mode,
             'kube_image_digest': kube_image_digest,
@@ -1270,8 +1266,6 @@ class AtomicK8sTemplateDefinitionTestCase(BaseK8sTemplateDefinitionTestCase):
         boot_volume_size = mock_cluster.labels.get('boot_volume_size')
         boot_volume_type = mock_cluster.labels.get('boot_volume_type')
         etcd_volume_type = mock_cluster.labels.get('etcd_volume_type')
-        ostree_remote = mock_cluster.labels.get('ostree_remote')
-        ostree_commit = mock_cluster.labels.get('ostree_commit')
         use_podman = mock_cluster.labels.get('use_podman')
         selinux_mode = mock_cluster.labels.get('selinux_mode')
         container_runtime = mock_cluster.labels.get('container_runtime')
@@ -1391,8 +1385,6 @@ class AtomicK8sTemplateDefinitionTestCase(BaseK8sTemplateDefinitionTestCase):
             'boot_volume_size': boot_volume_size,
             'boot_volume_type': boot_volume_type,
             'etcd_volume_type': etcd_volume_type,
-            'ostree_remote': ostree_remote,
-            'ostree_commit': ostree_commit,
             'use_podman': use_podman,
             'selinux_mode': selinux_mode,
             'kube_image_digest': kube_image_digest,

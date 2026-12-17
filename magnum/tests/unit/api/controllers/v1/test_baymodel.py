@@ -192,6 +192,9 @@ class TestPatch(api_base.FunctionalTest):
         p = mock.patch.object(attr_validator, 'validate_os_resources')
         self.mock_valid_os_res = p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(attr_validator, 'validate_template_image')
+        self.mock_valid_image = p.start()
+        self.addCleanup(p.stop)
         self.baymodel = obj_utils.create_test_cluster_template(
             self.context,
             name='bay_model_example_A',
@@ -234,6 +237,24 @@ class TestPatch(api_base.FunctionalTest):
         self.assertEqual('application/json', response.content_type)
         self.assertTrue(response.json['errors'])
         self.assertIn(baymodel.uuid, response.json['errors'][0]['detail'])
+
+    def test_update_image_of_a_baymodel_with_bay(self):
+        baymodel = obj_utils.create_test_cluster_template(self.context)
+        obj_utils.create_test_cluster(self.context,
+                                      cluster_template_id=baymodel.uuid)
+        self.mock_valid_image.side_effect = exception.InvalidParameterValue(
+            "Image fcos-45 is ubuntu, the template is fedora-coreos.")
+        response = self.patch_json('/baymodels/%s' % baymodel.uuid,
+                                   [{'path': '/image_id', 'value': 'fcos-45',
+                                     'op': 'replace'}],
+                                   expect_errors=True)
+        self.assertEqual(400, response.status_int)
+        self.mock_valid_image.side_effect = None
+        response = self.patch_json('/baymodels/%s' % baymodel.uuid,
+                                   [{'path': '/image_id', 'value': 'fcos-45',
+                                     'op': 'replace'}])
+        self.assertEqual(200, response.status_int)
+        self.assertEqual('fcos-45', response.json['image_id'])
 
     def test_update_baymodel_name_with_bay(self):
         baymodel = obj_utils.create_test_cluster_template(self.context)

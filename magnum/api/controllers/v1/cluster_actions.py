@@ -20,9 +20,12 @@ from magnum.api.controllers import base
 from magnum.api.controllers.v1 import types
 from magnum.api import expose
 from magnum.api import utils as api_utils
+from magnum.api import validation
 from magnum.common import exception
 from magnum.common import policy
+from magnum.drivers.heat import k8s_template_def
 from magnum import objects
+from magnum.objects import fields
 
 
 def _get_cluster_resource(cluster_ident, admin_action=None):
@@ -41,6 +44,30 @@ def _parse_kube_minor(tag):
     if m:
         return int(m.group(1)) * 1000 + int(m.group(2))
     return None
+
+
+def _validate_upgrade_start(cluster, new_cluster_template, nodegroup):
+    """Refuse here what the conductor would refuse before starting.
+
+    The upgrade is cast: its preparation outlasts an RPC reply, and a
+    refusal in the conductor would reach nobody.
+    """
+    if cluster.status not in fields.ClusterStatus.UPGRADE_FROM:
+        raise exception.NotSupported(
+            operation='Upgrading a cluster when status is "%s"'
+            % cluster.status)
+    current = cluster.cluster_template
+    template_id = (nodegroup.labels or {}).get('cluster_template_id')
+    if not nodegroup.is_default and template_id:
+        current = api_utils.get_resource('ClusterTemplate', template_id)
+    driver = (current.server_type, current.cluster_distro, current.coe)
+    new_driver = (new_cluster_template.server_type,
+                  new_cluster_template.cluster_distro,
+                  new_cluster_template.coe)
+    if driver != new_driver:
+        raise exception.InvalidParameterValue(
+            "Driver change during upgrade is not supported. Current "
+            "driver: %s, new driver: %s." % (driver, new_driver))
 
 
 def _validate_upgrade_version_skew(cluster, new_cluster_template, nodegroup):
@@ -69,6 +96,39 @@ def _validate_upgrade_version_skew(cluster, new_cluster_template, nodegroup):
             "Kubernetes version skew between the cluster control plane "
             "(%s) and the upgrade target (%s) exceeds the supported "
             "range of +/-1 minor version." % (cluster_tag, new_tag))
+
+
+def _validate_upgrade_network_driver(cluster, new_cluster_template):
+    """Check the network driver the upgraded cluster ends up on.
+
+    A cluster on Cilium stays there whatever the new template names (the
+    driver pins it), so only its step is checked: the nodes pick a Cilium
+    release per Kubernetes minor, and Cilium upgrades one minor at a time.
+    """
+    template = cluster.cluster_template
+    current = k8s_template_def.network_driver(cluster.labels, template)
+    labels = dict(cluster.labels or {})
+    old_tag = labels.get('kube_tag') or (template.labels or {}).get('kube_tag')
+    new_tag = (new_cluster_template.labels or {}).get('kube_tag')
+    if current == 'cilium':
+        if (new_cluster_template.network_driver not in
+                k8s_template_def.LABEL_NETWORK_DRIVERS):
+            # The label that pins Cilium means nothing over such a template.
+            raise exception.InvalidParameterValue(
+                "A cluster on Cilium cannot move to a template on network "
+                "driver '%s'." % new_cluster_template.network_driver)
+        old_minor = k8s_template_def.kube_minor(old_tag)
+        new_minor = k8s_template_def.kube_minor(new_tag)
+        if None not in (old_minor, new_minor) and new_minor - old_minor > 1:
+            raise exception.InvalidParameterValue(
+                "A cluster on Cilium upgrades one Kubernetes minor at a "
+                "time: %s to %s would skip a Cilium release."
+                % (old_tag, new_tag))
+        return
+    if new_tag:
+        labels['kube_tag'] = new_tag
+    validation.validate_cluster_network_driver(
+        new_cluster_template, labels, current, labels.get('network_driver'))
 
 
 class ClusterID(wtypes.Base):
@@ -142,6 +202,7 @@ class ActionsController(base.Controller):
                                         'cluster:resize_all_projects')
         policy.enforce(context, 'cluster:resize', cluster,
                        action='cluster:resize')
+        api_utils.validate_resize_start(cluster)
 
         if (cluster_resize_req.nodegroup == wtypes.Unset or
                 not cluster_resize_req.nodegroup):
@@ -227,9 +288,12 @@ class ActionsController(base.Controller):
             # Allow non-default nodegroups to upgrade to any template
             # The cluster_template_id label will be updated in the driver
 
+        _validate_upgrade_start(cluster, new_cluster_template, nodegroup)
         _validate_upgrade_version_skew(cluster, new_cluster_template, nodegroup)
+        if nodegroup.is_default:
+            _validate_upgrade_network_driver(cluster, new_cluster_template)
 
-        pecan.request.rpcapi.cluster_upgrade(
+        pecan.request.rpcapi.cluster_upgrade_async(
             cluster,
             new_cluster_template,
             cluster_upgrade_req.max_batch_size,

@@ -15,6 +15,7 @@
 import eventlet
 from heatclient import exc
 from oslo_log import log as logging
+from oslo_service import loopingcall
 from pycadf import cadftaxonomy as taxonomy
 import six
 from wsme import types as wtypes
@@ -36,12 +37,25 @@ CONF = magnum.conf.CONF
 
 LOG = logging.getLogger(__name__)
 
+# Seconds between looks at a cluster whose floating IP switch waits for its
+# nodepools, and how many looks they get to end their update.
+FLOATING_IP_FOLLOW_UP_INTERVAL = 30
+FLOATING_IP_FOLLOW_UP_LOOKS = 720
+
+
+def _forget_floating_ip_change(cluster):
+    """Drop a switch the cluster stack did not take: the record follows it."""
+    if 'floating_ip_enabled' in cluster.obj_what_changed():
+        cluster.floating_ip_enabled = not cluster.floating_ip_enabled
+        cluster.obj_reset_changes(['floating_ip_enabled'])
+
 
 @profiler.trace_cls("rpc")
 class Handler(object):
 
     def __init__(self):
         super(Handler, self).__init__()
+        self._floating_ip_follow_ups = set()
 
     # Cluster Operations
 
@@ -139,14 +153,19 @@ class Handler(object):
         health_changed = (cluster.health_status != health_status or
                           cluster.health_status_reason != health_status_reason)
 
-        if not node_count_changed and not health_changed and not labels_changed:
+        floating_ips_changed = (
+            'floating_ip_enabled' in cluster.obj_what_changed())
+
+        if not (node_count_changed or health_changed or labels_changed
+                or floating_ips_changed):
             return
 
         cluster.health_status = health_status
         cluster.health_status_reason = health_status_reason
 
         # If only health status changed, save and return — no stack update.
-        if not node_count_changed and not labels_changed:
+        if not (node_count_changed or labels_changed
+                or floating_ips_changed):
             cluster.save()
             return cluster
 
@@ -159,13 +178,21 @@ class Handler(object):
         # Backup the old node count so that we can restore it
         # in case of an exception.
         old_node_count = worker_ng.node_count
+        previous_labels = None
+        claimed = conductor_utils.claim_update(cluster, worker_ng)
 
         try:
             conductor_utils.notify_about_cluster_operation(
                 context, taxonomy.ACTION_UPDATE, taxonomy.OUTCOME_PENDING,
                 cluster)
 
-            if labels_changed and not node_count_changed:
+            if floating_ips_changed:
+                enabled = cluster.floating_ip_enabled
+                if not cluster_driver.switch_floating_ips(context, cluster):
+                    _forget_floating_ip_change(cluster)
+                    self._follow_up_floating_ips(context, cluster.uuid,
+                                                 enabled)
+            elif labels_changed and not node_count_changed:
                 # Labels-only update: re-extract template definition with
                 # new labels and push to all nodegroups. This triggers the
                 # reconciler on each node to converge to the new desired
@@ -176,13 +203,20 @@ class Handler(object):
                 # Sync patched cluster labels to default nodegroups so
                 # that a later upgrade (which reads nodegroup.labels via
                 # get_new_labels) does not revert user changes.
-                for ng in [cluster.default_ng_master,
-                           cluster.default_ng_worker]:
-                    if ng is not None:
-                        ng.labels = cluster.labels.copy()
-                        ng.save()
+                default_ngs = [ng for ng in (cluster.default_ng_master,
+                                             cluster.default_ng_worker)
+                               if ng is not None]
+                previous_labels = (
+                    objects.Cluster.get_by_uuid(context, cluster.uuid).labels,
+                    [ng.labels for ng in default_ngs])
+                for ng in default_ngs:
+                    ng.labels = cluster.labels.copy()
+                    ng.save()
 
-                cluster_driver.reconfigure_cluster(context, cluster)
+                cluster_driver.reconfigure_cluster(
+                    context, cluster, removed_labels=frozenset(
+                        set(previous_labels[0] or {}) -
+                        set(cluster.labels or {})))
             else:
                 # Node count change (scaling) — original behavior.
                 manager = scale_manager.get_scale_manager(
@@ -195,13 +229,23 @@ class Handler(object):
             cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
             cluster.status_reason = None
         except Exception as e:
-            cluster.status = fields.ClusterStatus.UPDATE_FAILED
+            # Labels no stack took would reach no node, and asking for them
+            # again would read as no change: a one-way label would be stuck.
+            if previous_labels is not None and not getattr(
+                    cluster_driver, 'stack_update_accepted', False):
+                cluster.labels, ng_labels = previous_labels
+                for ng, labels in zip(default_ngs, ng_labels):
+                    ng.labels = labels
+                    ng.save()
+            _forget_floating_ip_change(cluster)
+            cluster.status = conductor_utils.refused_update_status(e)
             cluster.status_reason = six.text_type(e)
             cluster.save()
             if node_count_changed:
                 # Restore the node_count
                 worker_ng.node_count = old_node_count
                 worker_ng.save()
+            conductor_utils.release_claim(claimed, refused=True)
             conductor_utils.notify_about_cluster_operation(
                 context, taxonomy.ACTION_UPDATE, taxonomy.OUTCOME_FAILURE,
                 cluster)
@@ -211,7 +255,41 @@ class Handler(object):
             raise
 
         cluster.save()
+        conductor_utils.release_claim(claimed)
         return cluster
+
+    def _follow_up_floating_ips(self, context, cluster_uuid, enabled):
+        """Ask for the switch again once the nodepools are ready for it.
+
+        Once per request: a switch that still finds a nodepool behind after
+        that is left to be asked for again.
+        """
+        if cluster_uuid in self._floating_ip_follow_ups:
+            return
+        self._floating_ip_follow_ups.add(cluster_uuid)
+        waits = iter(range(FLOATING_IP_FOLLOW_UP_LOOKS))
+
+        def switch_when_settled():
+            try:
+                cluster = objects.Cluster.get_by_uuid(context, cluster_uuid)
+                if (cluster.status == fields.ClusterStatus.UPDATE_IN_PROGRESS
+                        and next(waits, None) is not None):
+                    return
+                if (cluster.status == fields.ClusterStatus.UPDATE_COMPLETE
+                        and cluster.floating_ip_enabled != enabled):
+                    cluster.floating_ip_enabled = enabled
+                    self.cluster_update(
+                        context, cluster, cluster.default_ng_worker.node_count,
+                        cluster.health_status, cluster.health_status_reason)
+            except Exception:
+                LOG.exception("The floating IP switch of cluster %s was not "
+                              "followed up", cluster_uuid)
+            self._floating_ip_follow_ups.discard(cluster_uuid)
+            raise loopingcall.LoopingCallDone()
+
+        loopingcall.FixedIntervalLoopingCall(switch_when_settled).start(
+            interval=FLOATING_IP_FOLLOW_UP_INTERVAL,
+            initial_delay=FLOATING_IP_FOLLOW_UP_INTERVAL)
 
     def cluster_delete(self, context, uuid):
         LOG.debug('cluster_conductor cluster_delete')
@@ -286,29 +364,10 @@ class Handler(object):
         LOG.debug('cluster_conductor cluster_resize')
 
         osc = clients.OpenStackClients(context)
-        # NOTE(flwang): One of important user cases of /resize API is
-        # supporting the auto scaling action triggered by Kubernetes Cluster
-        # Autoscaler, so there are 2 cases may happen:
-        # 1. API could be triggered very offen
-        # 2. Scale up or down may fail and we would like to offer the ability
-        #    that recover the cluster to allow it being resized when last
-        #    update failed.
-        allow_update_status = (
-            fields.ClusterStatus.CREATE_COMPLETE,
-            fields.ClusterStatus.UPDATE_COMPLETE,
-            fields.ClusterStatus.RESUME_COMPLETE,
-            fields.ClusterStatus.RESTORE_COMPLETE,
-            fields.ClusterStatus.ROLLBACK_COMPLETE,
-            fields.ClusterStatus.SNAPSHOT_COMPLETE,
-            fields.ClusterStatus.CHECK_COMPLETE,
-            fields.ClusterStatus.ADOPT_COMPLETE,
-            fields.ClusterStatus.UPDATE_FAILED,
-            fields.ClusterStatus.UPDATE_IN_PROGRESS,
-            # Allow recovery from a failed rollback (e.g. a migration update
-            # that aborted then could not roll back) by retrying the resize.
-            fields.ClusterStatus.ROLLBACK_FAILED,
-        )
-        if cluster.status not in allow_update_status:
+        # The cluster-autoscaler resizes without looking at the cluster
+        # status: a resize let in mid-update cancels that update (an upgrade,
+        # a CA rotation). It is told to come back.
+        if cluster.status not in fields.ClusterStatus.RESIZE_FROM:
             conductor_utils.notify_about_cluster_operation(
                 context, taxonomy.ACTION_UPDATE, taxonomy.OUTCOME_FAILURE,
                 cluster)
@@ -338,7 +397,7 @@ class Handler(object):
         # Resize cluster
         try:
             nodegroup.node_count = node_count
-            nodegroup.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
+            claimed = conductor_utils.claim_update(cluster, nodegroup)
             nodegroup.save()
             conductor_utils.notify_about_cluster_operation(
                 context, taxonomy.ACTION_UPDATE, taxonomy.OUTCOME_PENDING,
@@ -348,12 +407,13 @@ class Handler(object):
                                           nodegroup)
             cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
             cluster.status_reason = None
+            conductor_utils.release_claim(claimed)
         except Exception as e:
-            cluster.status = fields.ClusterStatus.UPDATE_FAILED
+            cluster.status = conductor_utils.refused_update_status(e)
             cluster.status_reason = six.text_type(e)
             cluster.save()
             nodegroup.node_count = old_node_count
-            nodegroup.status = fields.ClusterStatus.UPDATE_FAILED
+            nodegroup.status = cluster.status
             nodegroup.status_reason = six.text_type(e)
             nodegroup.save()
             conductor_utils.notify_about_cluster_operation(
@@ -403,22 +463,7 @@ class Handler(object):
                         max_batch_size, nodegroup, rollback=False):
         LOG.debug('cluster_conductor cluster_upgrade')
 
-        # osc = clients.OpenStackClients(context)
-        allow_update_status = (
-            fields.ClusterStatus.CREATE_COMPLETE,
-            fields.ClusterStatus.UPDATE_COMPLETE,
-            fields.ClusterStatus.RESUME_COMPLETE,
-            fields.ClusterStatus.RESTORE_COMPLETE,
-            fields.ClusterStatus.ROLLBACK_COMPLETE,
-            fields.ClusterStatus.SNAPSHOT_COMPLETE,
-            fields.ClusterStatus.CHECK_COMPLETE,
-            fields.ClusterStatus.ADOPT_COMPLETE,
-            fields.ClusterStatus.UPDATE_FAILED,
-            # Allow recovery from a failed rollback (e.g. a migration update
-            # that aborted then could not roll back) by retrying the upgrade.
-            fields.ClusterStatus.ROLLBACK_FAILED,
-        )
-        if cluster.status not in allow_update_status:
+        if cluster.status not in fields.ClusterStatus.UPGRADE_FROM:
             conductor_utils.notify_about_cluster_operation(
                 context, taxonomy.ACTION_UPDATE, taxonomy.OUTCOME_FAILURE,
                 cluster)
@@ -459,6 +504,7 @@ class Handler(object):
         cluster_driver = driver.Driver.get_driver(ct.server_type,
                                                   ct.cluster_distro,
                                                   ct.coe)
+        conductor_utils.claim_update(cluster, nodegroup)
 
         # Heal a broken/missing Keystone trust before the Heat update. A trust
         # whose trustor (e.g. a disabled/deleted OIDC user) was removed is gone
@@ -490,6 +536,16 @@ class Handler(object):
 
         # Upgrade cluster
 
+        # The driver moves the records to the new template before Heat takes
+        # the update. A refused attempt must leave them on the template the
+        # nodes run: the retry reads there what the upgrade has to change.
+        template_id, labels, nodegroup_labels = (
+            cluster.cluster_template_id, cluster.labels, nodegroup.labels)
+        peer = None
+        if nodegroup.is_default:
+            peer = (cluster.default_ng_worker if nodegroup.role == 'master'
+                    else cluster.default_ng_master)
+            peer_labels = peer.labels
         try:
             conductor_utils.notify_about_cluster_operation(
                 context, taxonomy.ACTION_UPDATE, taxonomy.OUTCOME_PENDING,
@@ -499,6 +555,7 @@ class Handler(object):
             cluster.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
             nodegroup.status = fields.ClusterStatus.UPDATE_IN_PROGRESS
             cluster.status_reason = None
+            nodegroup.status_reason = None
             if (cluster.labels != wtypes.Unset and cluster.labels is not None
               and 'min_node_count' in cluster.labels):
                 nodegroup.min_node_count = cluster.labels['min_node_count']
@@ -506,6 +563,13 @@ class Handler(object):
               and 'max_node_count' in cluster.labels):
                 nodegroup.max_node_count = cluster.labels['max_node_count']
         except Exception as e:
+            if not getattr(cluster_driver, 'stack_update_accepted', False):
+                cluster.cluster_template_id = template_id
+                cluster.labels = labels
+                nodegroup.labels = nodegroup_labels
+                if peer is not None:
+                    peer.labels = peer_labels
+                    peer.save()
             cluster.status = fields.ClusterStatus.UPDATE_FAILED
             cluster.status_reason = six.text_type(e)
             cluster.save()

@@ -1,5 +1,8 @@
 #!/bin/sh
 
+# Joined after scripts that set -e: a failed attempt must reach the retry
+# and the result handling below.
+set +e
 set -u
 
 ssh_cmd="ssh -F /srv/magnum/.ssh/config root@localhost"
@@ -132,7 +135,7 @@ while [ "${attempt}" -le "${max_attempts}" ]; do
     $ssh_cmd systemctl start --wait magnum-reconcile.service
     rc=$?
 
-    if [ "${rc}" -eq 0 ]; then
+    if [ "${rc}" -eq 0 ] || $ssh_cmd grep -q '"status": "succeeded"' "${result_file}" 2>/dev/null; then
         break
     fi
 

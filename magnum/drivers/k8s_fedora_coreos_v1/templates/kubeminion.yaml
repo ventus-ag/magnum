@@ -521,6 +521,9 @@ resources:
       input_values:
         OS_STACK_ID: { get_param: "OS::stack_id" }
         timestamp_upgrade: { get_param: timestamp_upgrade }
+        # Re-fires on an image change, so Heat holds the rolling update on
+        # each rebuilt node until its reconcile signals.
+        server_image: { get_param: server_image }
         INSTANCE_NAME: { get_param: name }
         IS_UPGRADE: { get_param: is_upgrade }
         IS_RESIZE: { get_param: is_resize }

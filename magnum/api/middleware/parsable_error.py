@@ -18,6 +18,8 @@ response with one formatted so the client can parse it.
 Based on pecan.middleware.errordocument
 """
 
+import re
+
 from oslo_serialization import jsonutils
 
 from magnum.i18n import _
@@ -41,7 +43,8 @@ class ParsableErrorMiddleware(object):
                 title = err['title']
                 desc = err['description']
             elif 'faultstring' in err:
-                title = err['faultstring'].split('.', 1)[0]
+                # The first sentence; names and versions keep their dots.
+                title = re.split(r'\.(?:\s|$)', err['faultstring'], 1)[0]
                 desc = err['faultstring']
             else:
                 title = ''

@@ -76,12 +76,11 @@ class K8sFedoraTemplateDefinition(k8s_template_def.K8sTemplateDefinition):
         extra_params['nodes_affinity_policy'] = \
             CONF.cluster.nodes_affinity_policy
 
-        if cluster_template.network_driver == 'flannel':
-            extra_params["pods_network_cidr"] = \
-                cluster.labels.get('flannel_network_cidr', '10.100.0.0/16')
-        if cluster_template.network_driver == 'calico':
-            extra_params["pods_network_cidr"] = \
-                cluster.labels.get('calico_ipv4pool', '10.100.0.0/16')
+        pods_network_cidr = k8s_template_def.pods_network_cidr(
+            cluster.labels,
+            k8s_template_def.network_driver(cluster.labels, cluster_template))
+        if pods_network_cidr:
+            extra_params["pods_network_cidr"] = pods_network_cidr
 
         # check cloud provider and cinder options. If cinder is selected,
         # the cloud provider needs to be enabled.
@@ -97,10 +96,8 @@ class K8sFedoraTemplateDefinition(k8s_template_def.K8sTemplateDefinition):
 
         labels = self._get_relevant_labels(cluster, kwargs)
 
-        for label in self.addon_label_params:
-            label_value = labels.get(label)
-            if label_value:
-                extra_params[label] = label_value
+        extra_params.update(k8s_template_def.addon_label_values(
+            labels, self.addon_label_params))
 
         self._set_service_account_params(context, cluster, extra_params)
 
